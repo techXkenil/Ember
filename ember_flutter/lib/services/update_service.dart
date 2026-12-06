@@ -68,7 +68,9 @@ class UpdateService {
       final info = await PackageInfo.fromPlatform();
       final currentVersion = info.version;
 
-      final res = await http.get(Uri.parse('https://api.github.com/repos/AIwolfie/Ember/releases/latest'));
+      final res = await http.get(
+        Uri.parse('https://api.github.com/repos/techXkenil/Ember/releases/latest'),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         final tagName = (data['tag_name'] as String).replaceAll('v', '').trim();
@@ -89,7 +91,16 @@ class UpdateService {
         }
 
         if (isApkOutdated) {
-          availableApkUrl = data['html_url'];
+          final assets = data['assets'] as List<dynamic>? ?? [];
+          String? apkDownloadUrl;
+          for (final asset in assets) {
+            if (asset is Map && (asset['name']?.toString().endsWith('.apk') ?? false)) {
+              apkDownloadUrl = asset['browser_download_url']?.toString();
+              if (asset['name'] == 'Ember_Latest.apk') break;
+            }
+          }
+          availableApkUrl = apkDownloadUrl ??
+              'https://github.com/techXkenil/Ember/raw/main/Android_APK/Ember_Latest.apk';
           return UpdateStatus.outdated;
         }
       }

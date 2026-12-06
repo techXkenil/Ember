@@ -15,61 +15,92 @@ class AiRecommendationService {
   static final Map<String, Future<AiRecommendationResponse>> _activeRequests = {};
 
   /// Gets a Mix, falling back to local SQLite if it fails
-  static Future<AiRecommendationResponse> getAiMix(String mood) async {
+  static Future<AiRecommendationResponse> getAiMix(
+    String mood, {
+    bool forceRefresh = false,
+  }) async {
+    final requestKey = '${mood}_$forceRefresh';
     // 1. Debounce and Lock (Prevent users from spamming the button)
-    if (_activeRequests.containsKey(mood)) {
-      return _activeRequests[mood]!;
+    if (_activeRequests.containsKey(requestKey)) {
+      return _activeRequests[requestKey]!;
     }
 
-    final future = _getAiMixInternal(mood);
-    _activeRequests[mood] = future;
+    final future = _getAiMixInternal(mood, forceRefresh: forceRefresh);
+    _activeRequests[requestKey] = future;
 
     try {
       return await future;
     } finally {
-      _activeRequests.remove(mood);
+      _activeRequests.remove(requestKey);
     }
   }
 
-  static Future<AiRecommendationResponse> _getAiMixInternal(String mood) async {
+  static Future<AiRecommendationResponse> _getAiMixInternal(
+    String mood, {
+    bool forceRefresh = false,
+  }) async {
     try {
       final db = DatabaseService.instance;
       
-      // 2. Cache Layer
+      // 2. Cache Layer (bypassed on explicit forceRefresh)
       final cacheKey = 'local_mix_$mood';
-      final cachedString = await db.getCache(cacheKey);
-      if (cachedString != null) {
-        try {
-           final decoded = jsonDecode(cachedString);
-           final timestamp = decoded['timestamp'] ?? 0;
-           // 12 hour cache expiration (12 * 60 * 60 * 1000 = 43200000 ms)
-           if (DateTime.now().millisecondsSinceEpoch - timestamp < 43200000) {
-             final List<Map<String, String>> cachedSongs = (decoded['songs'] as List).map((e) => Map<String, String>.from(e)).toList();
-             return AiRecommendationResponse(songs: cachedSongs, reason: decoded['reason']);
-           }
-        } catch (_) {}
+      if (!forceRefresh) {
+        final cachedString = await db.getCache(cacheKey);
+        if (cachedString != null) {
+          try {
+             final decoded = jsonDecode(cachedString);
+             final timestamp = decoded['timestamp'] ?? 0;
+             // 12 hour cache expiration (12 * 60 * 60 * 1000 = 43200000 ms)
+             if (DateTime.now().millisecondsSinceEpoch - timestamp < 43200000) {
+               final List<Map<String, String>> cachedSongs = (decoded['songs'] as List).map((e) => Map<String, String>.from(e)).toList();
+               return AiRecommendationResponse(songs: cachedSongs, reason: decoded['reason']);
+             }
+          } catch (_) {}
+        }
       }
 
       final List<Map<String, String>> resolvedSongs = [];
+      final seenIds = <String>{};
 
-      // Combine direct Python search with local RecommenderService
-      final songSearchRes = await PythonService.search("$mood songs", filterType: "songs");
-      if (songSearchRes.isSuccess && songSearchRes.data != null && (songSearchRes.data as List).isNotEmpty) {
-         for(var item in (songSearchRes.data as List).take(10)) {
-           resolvedSongs.add(Map<String, String>.from(item.map((key, value) => MapEntry(key.toString(), value?.toString() ?? ''))));
-         }
+      // Prefer real YouTube Music curated mood playlists, fallback to search
+      final moodRes = await PythonService.moodMix(mood, limit: 20);
+      if (moodRes.isSuccess && moodRes.data != null && moodRes.data!.isNotEmpty) {
+        for (final item in moodRes.data!) {
+          final vId = item['videoId'] ?? '';
+          if (vId.isNotEmpty && seenIds.add(vId)) {
+            resolvedSongs.add(item);
+          }
+        }
+      } else {
+        final songSearchRes = await PythonService.search("$mood music", filterType: "songs");
+        if (songSearchRes.isSuccess && songSearchRes.data != null) {
+          for (final item in (songSearchRes.data as List).take(12)) {
+            final mapped = Map<String, String>.from(
+              (item as Map).map((key, value) => MapEntry(key.toString(), value?.toString() ?? '')),
+            );
+            final vId = mapped['videoId'] ?? '';
+            if (vId.isNotEmpty && seenIds.add(vId)) {
+              resolvedSongs.add(mapped);
+            }
+          }
+        }
       }
 
       final playHistory = await db.getPlayHistory();
-      final recentIds = playHistory.take(3).map((e) => e['videoId']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+      final recentIds = playHistory.take(3).map((e) => e['videoId'] ?? '').where((id) => id.isNotEmpty).toList();
       final seedIds = recentIds.isNotEmpty ? recentIds : ['default'];
-      
-      final localRecs = await RecommenderService.instance.getRecommendations(seedIds);
-      for(var rec in localRecs.take(10)) {
-          final mapped = Map<String, String>.from(rec.map((key, value) => MapEntry(key.toString(), value?.toString() ?? '')));
-          if(!resolvedSongs.any((s) => s['videoId'] == mapped['videoId'])) {
-              resolvedSongs.add(mapped);
-          }
+
+      final localRecs = await RecommenderService.instance.getRecommendations(
+        seedIds,
+        currentArtist: playHistory.isNotEmpty ? playHistory.first['artist'] : null,
+        limit: 12,
+        forHome: true,
+      );
+      for (final rec in localRecs.take(8)) {
+        final vId = rec['videoId'] ?? '';
+        if (vId.isNotEmpty && seenIds.add(vId)) {
+          resolvedSongs.add(rec);
+        }
       }
 
       if (resolvedSongs.isNotEmpty) {

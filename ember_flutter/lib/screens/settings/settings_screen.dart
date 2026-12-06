@@ -4,7 +4,6 @@ import 'package:ember_flutter/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:shorebird_code_push/shorebird_code_push.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../services/update_service.dart';
@@ -204,8 +203,13 @@ class SettingsScreen extends StatelessWidget {
                         subtitle: const Text('Remove all stored recent search queries', style: TextStyle(color: YTColors.secondary, fontSize: 12)),
                         onTap: () {
                           context.read<StorageBloc>().add(StorageClearSearch());
-                          ScaffoldMessenger.of(context)
-                              .showSnackBar(SnackBar(content: Text('Search history cleared'), backgroundColor: activeTheme.primary));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: const Text('Search history cleared'),
+                              backgroundColor: YTColors.surfaceLight,
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
                         },
                       ),
                       Divider(color: Colors.white.withValues(alpha: 0.05), height: 1, indent: 64),
@@ -219,8 +223,13 @@ class SettingsScreen extends StatelessWidget {
                         subtitle: const Text('Remove recently played tracks', style: TextStyle(color: YTColors.secondary, fontSize: 12)),
                         onTap: () {
                           context.read<StorageBloc>().add(StorageClearPlayHistory());
-                          ScaffoldMessenger.of(context)
-                              .showSnackBar(SnackBar(content: Text('Playback history cleared'), backgroundColor: activeTheme.primary));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: const Text('Playback history cleared'),
+                              backgroundColor: YTColors.surfaceLight,
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
                         },
                       ),
                     ],
@@ -255,7 +264,7 @@ class SettingsScreen extends StatelessWidget {
                     subtitle: FutureBuilder<PackageInfo>(
                       future: PackageInfo.fromPlatform(),
                       builder: (context, snapshot) {
-                        final version = snapshot.hasData ? snapshot.data!.version : '1.0.1';
+                        final version = snapshot.hasData ? snapshot.data!.version : '1.0.5';
                         return Text('v$version • Mayank & Kenil', style: const TextStyle(color: YTColors.secondary, fontSize: 12));
                       },
                     ),
@@ -292,7 +301,7 @@ class _UpdateSectionState extends State<_UpdateSection> {
   int? _patchNumber;
   UpdateStatus? _status;
   String? _feedback;
-  String _version = '1.0.1';
+  String _version = '1.0.5';
 
   @override
   void initState() {

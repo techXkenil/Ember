@@ -74,6 +74,14 @@ class PythonService {
     await DatabaseService.instance.deleteCache('stream_url_$videoId');
   }
 
+  static Future<void> setPlaybackWakeLock(bool enabled) async {
+    try {
+      await _channel.invokeMethod('set_playback_wakelock', {
+        'enabled': enabled,
+      });
+    } catch (_) {}
+  }
+
   static Future<Result<Map<String, String?>>> getStreamUrl(
     String videoId, {
     bool forceRefresh = false,
@@ -245,6 +253,67 @@ class PythonService {
     } catch (e) {
       debugPrint("Error in buildAffinityGraph: $e");
       return Failure("Failed to build affinity graph.", e);
+    }
+  }
+
+  static Future<Result<Map<String, dynamic>>> analyzeTasteProfile(
+    String eventsJson,
+  ) async {
+    try {
+      final String result =
+          await _channel.invokeMethod('analyze_taste_profile', {
+        'events_json': eventsJson,
+      });
+      final decoded = jsonDecode(result) as Map<String, dynamic>;
+      return Success(decoded);
+    } catch (e) {
+      debugPrint("Error in analyzeTasteProfile: $e");
+      return Failure("Failed to analyze taste profile.", e);
+    }
+  }
+
+  static Future<Result<List<Map<String, String>>>> relatedTracks(
+    String videoId, {
+    int limit = 24,
+  }) async {
+    try {
+      final List<dynamic> result =
+          await _channel.invokeMethod('related_tracks', {
+        'videoId': videoId,
+        'limit': limit,
+      });
+      final data = result.map((e) {
+        final map = e as Map<dynamic, dynamic>;
+        return map.map(
+          (key, value) => MapEntry(key.toString(), value?.toString() ?? ''),
+        );
+      }).toList();
+      return Success(data);
+    } catch (e) {
+      debugPrint("Error in relatedTracks: $e");
+      return Failure("Failed to fetch related tracks.", e);
+    }
+  }
+
+  static Future<Result<List<Map<String, String>>>> moodMix(
+    String mood, {
+    int limit = 24,
+  }) async {
+    try {
+      final List<dynamic> result = await _channel.invokeMethod('mood_mix', {
+        'mood': mood,
+        'limit': limit,
+      });
+      final data = result.map((e) {
+        final map = e as Map<dynamic, dynamic>;
+        return map.map(
+          (key, value) => MapEntry(key.toString(), value?.toString() ?? ''),
+        );
+      }).toList();
+      return Success(data);
+    } catch (e) {
+      debugPrint("Error in moodMix: $e");
+      return Failure("Failed to load mood mix.", e);
     }
   }
 }

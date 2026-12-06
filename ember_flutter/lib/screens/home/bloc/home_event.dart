@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:equatable/equatable.dart';
 
 abstract class HomeEvent extends Equatable {
@@ -10,7 +12,12 @@ abstract class HomeEvent extends Equatable {
 class HomeLoadRequested extends HomeEvent {
   final bool forceRefresh;
   final String? mood;
-  const HomeLoadRequested({this.forceRefresh = false, this.mood});
+  final Completer<void>? completer;
+  const HomeLoadRequested({
+    this.forceRefresh = false,
+    this.mood,
+    this.completer,
+  });
 
   @override
   List<Object?> get props => [forceRefresh, mood];
