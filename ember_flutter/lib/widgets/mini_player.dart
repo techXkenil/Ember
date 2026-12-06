@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:just_audio/just_audio.dart';
 
@@ -138,6 +139,7 @@ class _MiniPlayerState extends State<MiniPlayer>
         (_dragOffset > width * 0.28 || (vx > 320 && _dragOffset > 12));
 
     if (commitNext) {
+      HapticFeedback.lightImpact();
       _lastSwitchDirection = -1;
       _animateOffsetTo(
         -width,
@@ -163,6 +165,7 @@ class _MiniPlayerState extends State<MiniPlayer>
         },
       );
     } else if (commitPrev) {
+      HapticFeedback.lightImpact();
       _lastSwitchDirection = 1;
       _animateOffsetTo(
         width,
@@ -470,76 +473,84 @@ class _MiniPlayerState extends State<MiniPlayer>
                                   color: YTColors.primary,
                                   size: 20,
                                 ),
+                              onPressed: () {
+                                HapticFeedback.selectionClick();
+                                context.read<StorageBloc>().add(
+                                      StorageToggleFavorite(displayedTrack),
+                                    );
+                              },
+                            );
+                          },
+                        ),
+                        Builder(
+                          builder: (context) {
+                            Widget playPauseBtn;
+                            if (state.isFetchingStream ||
+                                processingState == ProcessingState.loading ||
+                                processingState ==
+                                    ProcessingState.buffering) {
+                              playPauseBtn = Padding(
+                                key: const ValueKey('loading'),
+                                padding: const EdgeInsets.all(12.0),
+                                child: SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: YTColors.primary,
+                                  ),
+                                ),
+                              );
+                            } else if (playing) {
+                              playPauseBtn = IconButton(
+                                key: const ValueKey('pause'),
+                                icon: Icon(
+                                  Icons.pause,
+                                  color: YTColors.primary,
+                                  size: 28,
+                                ),
                                 onPressed: () {
-                                  context.read<StorageBloc>().add(
-                                        StorageToggleFavorite(displayedTrack),
-                                      );
+                                  HapticFeedback.selectionClick();
+                                  audioBloc.add(AudioPause());
                                 },
                               );
-                            },
-                          ),
-                          Builder(
-                            builder: (context) {
-                              Widget playPauseBtn;
-                              if (state.isFetchingStream ||
-                                  processingState == ProcessingState.loading ||
-                                  processingState ==
-                                      ProcessingState.buffering) {
-                                playPauseBtn = Padding(
-                                  key: const ValueKey('loading'),
-                                  padding: const EdgeInsets.all(12.0),
-                                  child: SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: YTColors.primary,
-                                    ),
-                                  ),
-                                );
-                              } else if (playing) {
-                                playPauseBtn = IconButton(
-                                  key: const ValueKey('pause'),
-                                  icon: Icon(
-                                    Icons.pause,
-                                    color: YTColors.primary,
-                                    size: 28,
-                                  ),
-                                  onPressed: () => audioBloc.add(AudioPause()),
-                                );
-                              } else {
-                                playPauseBtn = IconButton(
-                                  key: const ValueKey('play'),
-                                  icon: Icon(
-                                    Icons.play_arrow,
-                                    color: YTColors.primary,
-                                    size: 28,
-                                  ),
-                                  onPressed: () => audioBloc.add(AudioResume()),
-                                );
-                              }
-                              return AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 250),
-                                transitionBuilder: (child, anim) =>
-                                    ScaleTransition(
-                                  scale: anim,
-                                  child: child,
+                            } else {
+                              playPauseBtn = IconButton(
+                                key: const ValueKey('play'),
+                                icon: Icon(
+                                  Icons.play_arrow,
+                                  color: YTColors.primary,
+                                  size: 28,
                                 ),
-                                child: playPauseBtn,
+                                onPressed: () {
+                                  HapticFeedback.selectionClick();
+                                  audioBloc.add(AudioResume());
+                                },
                               );
-                            },
+                            }
+                            return AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 250),
+                              transitionBuilder: (child, anim) =>
+                                  ScaleTransition(
+                                scale: anim,
+                                child: child,
+                              ),
+                              child: playPauseBtn,
+                            );
+                          },
+                        ),
+                        IconButton(
+                          icon: Icon(
+                            Icons.skip_next,
+                            color: YTColors.primary,
+                            size: 28,
                           ),
-                          IconButton(
-                            icon: Icon(
-                              Icons.skip_next,
-                              color: YTColors.primary,
-                              size: 28,
-                            ),
-                            onPressed: () {
-                              _lastSwitchDirection = -1;
-                              audioBloc.add(AudioSeekToNext());
-                            },
-                          ),
+                          onPressed: () {
+                            HapticFeedback.selectionClick();
+                            _lastSwitchDirection = -1;
+                            audioBloc.add(AudioSeekToNext());
+                          },
+                        ),
                         ],
                       ),
                     ),
@@ -555,17 +566,19 @@ class _MiniPlayerState extends State<MiniPlayer>
                             builder: (context, durSnap) {
                               final duration = durSnap.data ?? Duration.zero;
                               final position = posSnap.data ?? Duration.zero;
+                              final fallbackTotalMs =
+                                  _parseDurationString(displayedTrack['duration']);
+                              final totalMs = duration.inMilliseconds > 0
+                                  ? duration.inMilliseconds
+                                  : fallbackTotalMs;
                               double progress = 0.0;
-                              if (duration.inMilliseconds > 0) {
-                                progress = position.inMilliseconds /
-                                    duration.inMilliseconds;
-                              } else if (audioBloc.player.audioSource == null &&
-                                  state.resumePositionMs != null) {
-                                int totalMs = _parseDurationString(
-                                    displayedTrack['duration']);
-                                if (totalMs > 0) {
-                                  progress = state.resumePositionMs! / totalMs;
-                                }
+                              if (totalMs > 0) {
+                                final effectivePosMs =
+                                    (audioBloc.player.audioSource == null &&
+                                            state.resumePositionMs != null)
+                                        ? state.resumePositionMs!
+                                        : position.inMilliseconds;
+                                progress = effectivePosMs / totalMs;
                               }
                               progress = progress.clamp(0.0, 1.0);
                               return LinearProgressIndicator(

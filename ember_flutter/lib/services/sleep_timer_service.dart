@@ -10,6 +10,7 @@ class SleepTimerService {
   Duration? _remaining;
   String? _activePreset;
   bool _isEndOfTrack = false;
+  AudioBloc? _activeAudioBloc;
 
   StreamSubscription? _trackSub;
 
@@ -23,6 +24,7 @@ class SleepTimerService {
   void startTimer(Duration duration, AudioBloc audioBloc, String preset) {
     cancel();
 
+    _activeAudioBloc = audioBloc;
     _remaining = duration;
     _activePreset = preset;
     _isEndOfTrack = false;
@@ -51,6 +53,7 @@ class SleepTimerService {
   void startEndOfTrack(AudioBloc audioBloc) {
     cancel();
 
+    _activeAudioBloc = audioBloc;
     _isEndOfTrack = true;
     _activePreset = 'End of Track';
     _updateNotifiers();
@@ -86,6 +89,12 @@ class SleepTimerService {
     _countdownTimer = null;
     _trackSub?.cancel();
     _trackSub = null;
+    if (_activeAudioBloc != null && !_activeAudioBloc!.isClosed) {
+      try {
+        _activeAudioBloc!.player.setVolume(1.0);
+      } catch (_) {}
+    }
+    _activeAudioBloc = null;
     _remaining = null;
     _activePreset = null;
     _isEndOfTrack = false;

@@ -137,9 +137,10 @@ class MainActivity: FlutterActivity() {
                     }
                 }
                 "get_home" -> {
+                    val recentIdsStr = call.argument<String>("recent_ids_str") ?: ""
                     executor.execute {
                         try {
-                            val res = module.callAttr("get_home").toString()
+                            val res = module.callAttr("get_home", recentIdsStr).toString()
                             runOnUiThread { result.success(res) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
@@ -188,6 +189,43 @@ class MainActivity: FlutterActivity() {
                         try {
                             val res = module.callAttr("build_affinity_graph", historyJson)?.toString()
                             runOnUiThread { result.success(res) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
+                        }
+                    }
+                }
+                "analyze_taste_profile" -> {
+                    val eventsJson = call.argument<String>("events_json") ?: "[]"
+                    executor.execute {
+                        try {
+                            val res = module.callAttr("analyze_taste_profile", eventsJson)?.toString()
+                            runOnUiThread { result.success(res) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
+                        }
+                    }
+                }
+                "related_tracks" -> {
+                    val videoId = call.argument<String>("videoId") ?: ""
+                    val limit = call.argument<Int>("limit") ?: 24
+                    executor.execute {
+                        try {
+                            val res = module.callAttr("related_tracks", videoId, limit)
+                            val kotlinList = res.asList().map { it.asMap().mapKeys { k -> k.key.toString() }.mapValues { v -> v.value.toString() } }
+                            runOnUiThread { result.success(kotlinList) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
+                        }
+                    }
+                }
+                "mood_mix" -> {
+                    val mood = call.argument<String>("mood") ?: ""
+                    val limit = call.argument<Int>("limit") ?: 24
+                    executor.execute {
+                        try {
+                            val res = module.callAttr("mood_mix", mood, limit)
+                            val kotlinList = res.asList().map { it.asMap().mapKeys { k -> k.key.toString() }.mapValues { v -> v.value.toString() } }
+                            runOnUiThread { result.success(kotlinList) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
                         }

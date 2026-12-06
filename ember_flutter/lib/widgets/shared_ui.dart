@@ -2,6 +2,7 @@ import 'dart:ui';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
@@ -9,13 +10,13 @@ import 'package:ember_flutter/blocs/audio/audio_event.dart';
 import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:ember_flutter/widgets/playlist_sheet.dart';
 
+import 'package:ember_flutter/services/recommender_service.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:ember_flutter/blocs/storage/storage_bloc.dart';
 import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/screens/download/bloc/download_bloc.dart';
 import 'package:ember_flutter/screens/artist/artist_screen.dart';
 import 'package:ember_flutter/screens/playlist/playlist_screen.dart';
-import 'package:ember_flutter/screens/player/full_player_screen.dart';
 
 class SharedUI {
   static Widget buildSectionTitle(String title, {VoidCallback? onMoreTap}) {
@@ -49,9 +50,14 @@ class SharedUI {
     );
   }
 
-  static void showTrackOptions(BuildContext context, Map<String, String> track) {
+  static void showTrackOptions(
+    BuildContext context,
+    Map<String, String> track, {
+    String? removeFromPlaylistName,
+  }) {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) {
         return ClipRRect(
@@ -61,8 +67,10 @@ class SharedUI {
             child: Container(
               color: YTColors.surface.withValues(alpha: 0.8),
               padding: const EdgeInsets.only(top: 8, bottom: 16),
-              child: Wrap(
-                children: [
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
                   Center(
                     child: Container(
                       width: 40,
@@ -116,6 +124,57 @@ class SharedUI {
                   ),
                   const Divider(color: Colors.white10),
                   ListTile(
+                    leading: const Icon(Icons.radio_rounded, color: Colors.white),
+                    title: const Text(
+                      'Start Radio',
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
+                    ),
+                    onTap: () async {
+                      final videoId = track['videoId'] ?? '';
+                      final audioBloc = context.read<AudioBloc>();
+                      final messenger = ScaffoldMessenger.of(context);
+                      Navigator.pop(ctx);
+                      if (videoId.isEmpty) return;
+                      messenger.showSnackBar(
+                        const SnackBar(
+                          content: Text('Starting personalized radio...'),
+                          duration: Duration(seconds: 2),
+                        ),
+                      );
+                      final radioTracks = await RecommenderService.instance
+                          .getRecommendations(
+                        [videoId],
+                        currentArtist: track['artist'],
+                        limit: 20,
+                      );
+                      audioBloc.add(
+                        AudioPlayQueue([track, ...radioTracks], startIndex: 0),
+                      );
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.not_interested_rounded, color: Colors.white70),
+                    title: const Text(
+                      'Not Interested',
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
+                    ),
+                    onTap: () async {
+                      final audioBloc = context.read<AudioBloc>();
+                      final messenger = ScaffoldMessenger.of(context);
+                      Navigator.pop(ctx);
+                      await RecommenderService.instance.markNotInterested(track);
+                      if (audioBloc.state.currentTrack?['videoId'] == track['videoId']) {
+                        audioBloc.add(AudioSeekToNext());
+                      }
+                      messenger.showSnackBar(
+                        const SnackBar(
+                          content: Text("Got it — we'll tune your recommendations"),
+                          duration: Duration(seconds: 2),
+                        ),
+                      );
+                    },
+                  ),
+                  ListTile(
                     leading: const Icon(Icons.playlist_play_rounded, color: Colors.white),
                     title: const Text(
                       'Play Next',
@@ -163,6 +222,26 @@ class SharedUI {
                       showPlaylistSheet(context, track: track);
                     },
                   ),
+                  if (removeFromPlaylistName != null)
+                    ListTile(
+                      leading: const Icon(Icons.delete_outline, color: Colors.redAccent),
+                      title: const Text(
+                        'Remove from Playlist',
+                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
+                      ),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        context.read<StorageBloc>().add(
+                              StorageRemoveFromPlaylist(
+                                name: removeFromPlaylistName,
+                                videoId: track['videoId'] ?? '',
+                              ),
+                            );
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Removed track from playlist')),
+                        );
+                      },
+                    ),
                   BlocBuilder<DownloadBloc, DownloadState>(
                     builder: (context, downloadState) {
                       final videoId = track['videoId'] ?? '';
@@ -202,6 +281,7 @@ class SharedUI {
                     },
                   ),
                 ],
+                ),
               ),
             ),
           ),
@@ -227,6 +307,7 @@ class SharedUI {
   }
 
   static void playFromList(BuildContext context, List<Map<String, String>> list, int index) {
+    HapticFeedback.selectionClick();
     context.read<AudioBloc>().add(AudioPlayQueue(list, startIndex: index));
     context.read<StorageBloc>().add(StorageAddPlayHistory(list[index]));
   }
@@ -270,6 +351,7 @@ class SharedUI {
                               CachedNetworkImage(
                                 imageUrl: track['artworkUrl'] ?? track['image'] ?? '',
                                 width: itemWidth,
+                                memCacheWidth: 320,
                                 fit: BoxFit.cover,
                                 placeholder: (c, u) => Container(width: itemWidth, color: YTColors.surfaceLight),
                                 errorWidget: (context, error, stackTrace) => Container(
@@ -280,10 +362,29 @@ class SharedUI {
                               ),
                               BlocBuilder<AudioBloc, AudioState>(
                                 builder: (context, audioState) {
-                                  if (audioState.currentTrack?['videoId'] == track['videoId']) {
+                                  if (track['videoId'] != null &&
+                                      track['videoId']!.isNotEmpty &&
+                                      audioState.currentTrack?['videoId'] == track['videoId']) {
+                                    final isPlaying = audioState.playerState?.playing ?? false;
+                                    final isBusy = audioState.isFetchingStream;
                                     return Container(
                                       color: Colors.black54,
-                                      child: Center(child: Icon(Icons.equalizer, color: YTColors.primary, size: 48)),
+                                      child: Center(
+                                        child: isBusy
+                                            ? SizedBox(
+                                                width: 28,
+                                                height: 28,
+                                                child: CircularProgressIndicator(
+                                                  strokeWidth: 2.5,
+                                                  color: YTColors.primary,
+                                                ),
+                                              )
+                                            : Icon(
+                                                isPlaying ? Icons.equalizer : Icons.pause_rounded,
+                                                color: YTColors.primary,
+                                                size: 44,
+                                              ),
+                                      ),
                                     );
                                   }
                                   return const SizedBox.shrink();
@@ -400,6 +501,7 @@ class _SwipeableQuickPicksGridState extends State<SwipeableQuickPicksGrid> {
                                     children: [
                                       CachedNetworkImage(
                                         imageUrl: track['artworkUrl'] ?? '',
+                                        memCacheWidth: 160,
                                         fit: BoxFit.cover,
                                         placeholder: (c, u) => Container(color: YTColors.surfaceLight),
                                         errorWidget: (c, e, s) => Container(
@@ -409,10 +511,29 @@ class _SwipeableQuickPicksGridState extends State<SwipeableQuickPicksGrid> {
                                       ),
                                       BlocBuilder<AudioBloc, AudioState>(
                                         builder: (context, audioState) {
-                                          if (audioState.currentTrack?['videoId'] == track['videoId']) {
+                                          if (track['videoId'] != null &&
+                                              track['videoId']!.isNotEmpty &&
+                                              audioState.currentTrack?['videoId'] == track['videoId']) {
+                                            final isPlaying = audioState.playerState?.playing ?? false;
+                                            final isBusy = audioState.isFetchingStream;
                                             return Container(
                                               color: Colors.black54,
-                                              child: Center(child: Icon(Icons.equalizer, color: YTColors.primary, size: 28)),
+                                              child: Center(
+                                                child: isBusy
+                                                    ? SizedBox(
+                                                        width: 20,
+                                                        height: 20,
+                                                        child: CircularProgressIndicator(
+                                                          strokeWidth: 2,
+                                                          color: YTColors.primary,
+                                                        ),
+                                                      )
+                                                    : Icon(
+                                                        isPlaying ? Icons.equalizer : Icons.pause_rounded,
+                                                        color: YTColors.primary,
+                                                        size: 26,
+                                                      ),
+                                              ),
                                             );
                                           }
                                           return const SizedBox.shrink();

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:ember_flutter/widgets/shared_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,10 +14,43 @@ import 'bloc/home_state.dart';
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
 
+  Future<void> _handleRefresh(BuildContext context, {String? mood}) async {
+    HapticFeedback.mediumImpact();
+    final completer = Completer<void>();
+    context.read<HomeBloc>().add(
+          HomeLoadRequested(
+            forceRefresh: true,
+            mood: mood,
+            completer: completer,
+          ),
+        );
+    await completer.future.timeout(
+      const Duration(seconds: 25),
+      onTimeout: () {},
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return BlocBuilder<ThemeCubit, EmberThemeOption>(builder: (context, themeOption) {
-      return BlocBuilder<HomeBloc, HomeState>(
+      return BlocConsumer<HomeBloc, HomeState>(
+        listenWhen: (previous, current) =>
+            current is HomeLoaded &&
+            current.refreshError != null &&
+            (previous is! HomeLoaded || previous.refreshError != current.refreshError),
+        listener: (context, state) {
+          if (state is HomeLoaded && state.refreshError != null) {
+            ScaffoldMessenger.of(context)
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                SnackBar(
+                  content: Text(state.refreshError!),
+                  behavior: SnackBarBehavior.floating,
+                  duration: const Duration(seconds: 3),
+                ),
+              );
+          }
+        },
         builder: (context, state) {
           if (state is HomeLoading) {
             return _buildHomeSkeleton();
@@ -67,48 +102,72 @@ class HomeScreen extends StatelessWidget {
               final tB = (b['title'] as String).toLowerCase();
               int score(String title) {
                 if (title.contains('quick picks')) return 0;
-                if (title.contains('artist') || title.contains('recommend')) return 1;
+                if (title.contains('top artists')) return 1;
                 if (title.contains('listen again')) return 2;
-                return 3;
+                if (title.startsWith('mix ') ||
+                    title.contains('inspired by') ||
+                    title.contains('because you')) {
+                  return 3;
+                }
+                if (title.contains('recommend')) return 4;
+                return 5;
               }
 
               return score(tA).compareTo(score(tB));
             });
 
             if (sections.isEmpty || (sections.length == 1 && (sections.first['tracks'] as List).isEmpty)) {
-              return Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
+              return RefreshIndicator(
+                color: Colors.black,
+                backgroundColor: Colors.white,
+                onRefresh: () => _handleRefresh(context, mood: state.activeMood),
+                child: ListView(
+                  physics: const AlwaysScrollableScrollPhysics(
+                    parent: ClampingScrollPhysics(),
+                  ),
                   children: [
-                    const Icon(Icons.music_off, size: 80, color: Colors.white24),
-                    const SizedBox(height: 16),
-                    const Text(
-                      "Cannot load home feed",
-                      style: TextStyle(
-                        color: Colors.white54,
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: YTColors.primary,
-                        foregroundColor: Colors.black,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(24),
+                    SizedBox(
+                      height: MediaQuery.of(context).size.height * 0.65,
+                      child: Center(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.music_off, size: 80, color: Colors.white24),
+                            const SizedBox(height: 16),
+                            const Text(
+                              "Cannot load home feed",
+                              style: TextStyle(
+                                color: Colors.white54,
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 24),
+                            ElevatedButton(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: YTColors.primary,
+                                foregroundColor: Colors.black,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(24),
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 24,
+                                  vertical: 14,
+                                ),
+                              ),
+                              onPressed: () => context.read<HomeBloc>().add(
+                                    HomeLoadRequested(
+                                      forceRefresh: true,
+                                      mood: state.activeMood,
+                                    ),
+                                  ),
+                              child: const Text(
+                                'Tap to Refresh',
+                                style: TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                            ),
+                          ],
                         ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 14,
-                        ),
-                      ),
-                      onPressed: () => context.read<HomeBloc>().add(
-                            const HomeLoadRequested(forceRefresh: true),
-                          ),
-                      child: const Text(
-                        'Tap to Refresh',
-                        style: TextStyle(fontWeight: FontWeight.bold),
                       ),
                     ),
                   ],
@@ -122,11 +181,7 @@ class HomeScreen extends StatelessWidget {
               child: RefreshIndicator(
                 color: Colors.black,
                 backgroundColor: Colors.white,
-                onRefresh: () async {
-                  context.read<HomeBloc>().add(
-                        const HomeLoadRequested(forceRefresh: true),
-                      );
-                },
+                onRefresh: () => _handleRefresh(context, mood: state.activeMood),
                 child: ListView(
                   physics: const AlwaysScrollableScrollPhysics(
                     parent: ClampingScrollPhysics(),

@@ -21,15 +21,64 @@ class DatabaseService {
 
     return await openDatabase(
       path,
-      version: 1,
+      version: 2,
       onCreate: _createDB,
       onUpgrade: (db, oldVersion, newVersion) async {
         // Safe migration: User playlists, favorites, history, and downloads are strictly preserved.
+        if (oldVersion < 2) {
+          await _createTelemetryTables(db);
+        }
       },
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
     );
+  }
+
+  Future<void> _createTelemetryTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS play_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        videoId TEXT,
+        artistNormalized TEXT,
+        title TEXT,
+        startedAt INTEGER,
+        playedMs INTEGER,
+        durationMs INTEGER,
+        completionRatio REAL,
+        source TEXT,
+        skippedEarly INTEGER,
+        timeBucket TEXT
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS track_stats (
+        videoId TEXT PRIMARY KEY,
+        trackData TEXT,
+        playCount INTEGER DEFAULT 0,
+        completeCount INTEGER DEFAULT 0,
+        earlySkipCount INTEGER DEFAULT 0,
+        lastPlayedAt INTEGER DEFAULT 0,
+        affinityScore REAL DEFAULT 0
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS track_feedback (
+        videoId TEXT PRIMARY KEY,
+        status TEXT,
+        trackData TEXT,
+        timestamp INTEGER
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS muted_artists (
+        artistNormalized TEXT PRIMARY KEY,
+        timestamp INTEGER
+      )
+    ''');
   }
 
   Future<void> _createDB(Database db, int version) async {
@@ -94,6 +143,8 @@ class DatabaseService {
         timestamp INTEGER
       )
     ''');
+
+    await _createTelemetryTables(db);
   }
 
   // --- Downloads ---
@@ -185,7 +236,7 @@ class DatabaseService {
   Future<void> addPlayHistory(Map<String, String> track) async {
     final db = await instance.database;
     final videoId = track['videoId'];
-    if (videoId == null) return;
+    if (videoId == null || videoId.isEmpty) return;
 
     await db.insert(
         'play_history',
@@ -196,15 +247,15 @@ class DatabaseService {
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
 
-    // Limits
+    // Keep last 200 unique tracks so taste decay & listen-again have room
     final count = Sqflite.firstIntValue(
           await db.rawQuery('SELECT COUNT(*) FROM play_history'),
         ) ??
         0;
-    if (count > 50) {
+    if (count > 200) {
       await db.execute(
         'DELETE FROM play_history WHERE id IN (SELECT id FROM play_history ORDER BY timestamp ASC LIMIT ?)',
-        [count - 50],
+        [count - 200],
       );
     }
   }
@@ -213,8 +264,204 @@ class DatabaseService {
     final db = await instance.database;
     final res = await db.query('play_history', orderBy: 'timestamp DESC');
     return res.map((e) {
-      return Map<String, String>.from(jsonDecode(e['trackData'] as String));
+      final track =
+          Map<String, String>.from(jsonDecode(e['trackData'] as String));
+      track['timestamp'] = (e['timestamp'] ?? '').toString();
+      return track;
     }).toList();
+  }
+
+  // --- Implicit Telemetry & Feedback (V2) ---
+  static String normalizeArtistKey(String? raw) {
+    final cleaned = (raw ?? '')
+        .replaceAll(RegExp(r'\s*-\s*Topic$', caseSensitive: false), '')
+        .trim();
+    if (cleaned.isEmpty) return '';
+    final lower = cleaned.toLowerCase();
+    if (lower == 'unknown' ||
+        lower == 'unknown artist' ||
+        lower == 'various artists') {
+      return '';
+    }
+    return cleaned;
+  }
+
+  static String currentTimeBucket([DateTime? dt]) {
+    final hour = (dt ?? DateTime.now()).hour;
+    if (hour >= 5 && hour < 12) return 'morning';
+    if (hour >= 12 && hour < 17) return 'afternoon';
+    if (hour >= 17 && hour < 22) return 'evening';
+    return 'night';
+  }
+
+  Future<void> recordPlayEvent({
+    required Map<String, String> track,
+    required int playedMs,
+    required int durationMs,
+    String source = 'queue',
+  }) async {
+    final videoId = track['videoId'];
+    if (videoId == null || videoId.isEmpty || playedMs < 1500) return;
+
+    final db = await instance.database;
+    final now = DateTime.now();
+    final nowMs = now.millisecondsSinceEpoch;
+    final startedAt = nowMs - playedMs;
+    final ratio = durationMs > 0
+        ? (playedMs / durationMs).clamp(0.0, 1.5)
+        : (playedMs / 180000.0).clamp(0.0, 1.2);
+    final skippedEarly =
+        (playedMs < 20000 && (durationMs <= 0 || ratio < 0.25)) ? 1 : 0;
+    final completed = (ratio >= 0.60 || playedMs >= 90000) ? 1 : 0;
+    final artistNorm = normalizeArtistKey(track['artist']);
+    final bucket = currentTimeBucket(now);
+
+    await db.insert('play_events', {
+      'videoId': videoId,
+      'artistNormalized': artistNorm,
+      'title': track['title'] ?? '',
+      'startedAt': startedAt,
+      'playedMs': playedMs,
+      'durationMs': durationMs,
+      'completionRatio': ratio,
+      'source': source,
+      'skippedEarly': skippedEarly,
+      'timeBucket': bucket,
+    });
+
+    // Keep latest 1500 events
+    final count = Sqflite.firstIntValue(
+          await db.rawQuery('SELECT COUNT(*) FROM play_events'),
+        ) ??
+        0;
+    if (count > 1500) {
+      await db.execute(
+        'DELETE FROM play_events WHERE id IN (SELECT id FROM play_events ORDER BY startedAt ASC LIMIT ?)',
+        [count - 1500],
+      );
+    }
+
+    // Update aggregated track stats
+    final existing = await db.query(
+      'track_stats',
+      where: 'videoId = ?',
+      whereArgs: [videoId],
+    );
+    int playCount = 1;
+    int completeCount = completed;
+    int earlySkipCount = skippedEarly;
+    if (existing.isNotEmpty) {
+      final row = existing.first;
+      playCount = ((row['playCount'] as int?) ?? 0) + 1;
+      completeCount = ((row['completeCount'] as int?) ?? 0) + completed;
+      earlySkipCount = ((row['earlySkipCount'] as int?) ?? 0) + skippedEarly;
+    }
+    final double score =
+        (completeCount * 3.0) + (playCount * 0.6) - (earlySkipCount * 2.5);
+
+    await db.insert(
+      'track_stats',
+      {
+        'videoId': videoId,
+        'trackData': jsonEncode(track),
+        'playCount': playCount,
+        'completeCount': completeCount,
+        'earlySkipCount': earlySkipCount,
+        'lastPlayedAt': nowMs,
+        'affinityScore': score,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getPlayEvents({int limit = 500}) async {
+    final db = await instance.database;
+    return await db.query(
+      'play_events',
+      orderBy: 'startedAt DESC',
+      limit: limit,
+    );
+  }
+
+  Future<Map<String, Map<String, dynamic>>> getTrackStatsMap() async {
+    final db = await instance.database;
+    final rows = await db.query('track_stats');
+    final Map<String, Map<String, dynamic>> out = {};
+    for (final row in rows) {
+      final id = row['videoId'] as String?;
+      if (id != null && id.isNotEmpty) {
+        out[id] = row;
+      }
+    }
+    return out;
+  }
+
+  Future<void> setTrackFeedback(
+    Map<String, String> track,
+    String status, // 'like', 'dislike', 'not_interested', or 'clear'
+  ) async {
+    final videoId = track['videoId'];
+    if (videoId == null || videoId.isEmpty) return;
+    final db = await instance.database;
+    if (status == 'clear') {
+      await db
+          .delete('track_feedback', where: 'videoId = ?', whereArgs: [videoId]);
+    } else {
+      await db.insert(
+        'track_feedback',
+        {
+          'videoId': videoId,
+          'status': status,
+          'trackData': jsonEncode(track),
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+  }
+
+  Future<Set<String>> getSuppressedVideoIds() async {
+    final db = await instance.database;
+    final rows = await db.query(
+      'track_feedback',
+      columns: ['videoId'],
+      where: "status IN ('dislike', 'not_interested')",
+    );
+    return rows
+        .map((r) => r['videoId'] as String? ?? '')
+        .where((id) => id.isNotEmpty)
+        .toSet();
+  }
+
+  Future<void> setArtistMuted(String artist, bool muted) async {
+    final norm = normalizeArtistKey(artist).toLowerCase();
+    if (norm.isEmpty) return;
+    final db = await instance.database;
+    if (muted) {
+      await db.insert(
+        'muted_artists',
+        {
+          'artistNormalized': norm,
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } else {
+      await db.delete(
+        'muted_artists',
+        where: 'artistNormalized = ?',
+        whereArgs: [norm],
+      );
+    }
+  }
+
+  Future<Set<String>> getMutedArtists() async {
+    final db = await instance.database;
+    final rows = await db.query('muted_artists');
+    return rows
+        .map((r) => (r['artistNormalized'] as String? ?? '').toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toSet();
   }
 
   Future<void> clearPlayHistory() async {

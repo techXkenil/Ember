@@ -31,6 +31,13 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   final Map<String, int> _trackRetryCounts = {};
   final Map<String, Duration> _lastKnownPositions = {};
 
+  // Play-session telemetry & live queue steering
+  Map<String, String>? _sessionTrack;
+  Map<String, String>? _lastEnjoyedTrack;
+  int _sessionAccumulatedMs = 0;
+  DateTime? _sessionPlayStartedAt;
+  String _sessionSource = 'queue';
+
   // Storage of stream subs
   StreamSubscription? _currentIndexSub;
   StreamSubscription? _playerStateSub;
@@ -138,10 +145,18 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       emit(state.copyWith(playerState: event.playerState));
       if (event.playerState.playing) {
         _shouldBePlaying = true;
-      } else if (wasPlaying &&
-          event.playerState.processingState == ProcessingState.ready) {
-        // Genuine transition from playing -> paused (notification, earbuds, or audio focus).
-        _shouldBePlaying = false;
+        _sessionPlayStartedAt ??= DateTime.now();
+      } else {
+        if (_sessionPlayStartedAt != null) {
+          _sessionAccumulatedMs +=
+              DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds;
+          _sessionPlayStartedAt = null;
+        }
+        if (wasPlaying &&
+            event.playerState.processingState == ProcessingState.ready) {
+          // Genuine transition from playing -> paused (notification, earbuds, or audio focus).
+          _shouldBePlaying = false;
+        }
       }
       _syncWakeLock();
       if (event.playerState.processingState == ProcessingState.completed) {
@@ -169,6 +184,9 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
     on<AudioPlayNext>(_onPlayNext);
     on<AudioAddToQueue>(_onAddToQueue);
+    on<AudioToggleShuffle>(_onToggleShuffle);
+    on<AudioCycleRepeatMode>(_onCycleRepeatMode);
+    on<AudioReorderQueue>(_onReorderQueue);
 
     _currentIndexSub = player.currentIndexStream.listen((index) {
       add(AudioCurrentIndexChanged(index));
@@ -228,6 +246,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
   @override
   Future<void> close() {
+    _flushSessionTelemetry(steerQueue: false);
     _currentIndexSub?.cancel();
     _playerStateSub?.cancel();
     _positionSub?.cancel();
@@ -352,6 +371,60 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     }
   }
 
+  void _beginSessionTelemetry(Map<String, String> track, {String source = 'queue'}) {
+    if (_sessionTrack?['videoId'] == track['videoId']) return;
+    _flushSessionTelemetry(steerQueue: true);
+    _sessionTrack = track;
+    _sessionAccumulatedMs = 0;
+    _sessionPlayStartedAt = player.playing ? DateTime.now() : null;
+    _sessionSource = source;
+  }
+
+  void _flushSessionTelemetry({required bool steerQueue}) {
+    final track = _sessionTrack;
+    if (track == null) return;
+    if (_sessionPlayStartedAt != null) {
+      _sessionAccumulatedMs +=
+          DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds;
+      _sessionPlayStartedAt = null;
+    }
+    final playedMs = _sessionAccumulatedMs;
+    final durationMs = player.duration?.inMilliseconds ?? 0;
+    final src = _sessionSource;
+    _sessionTrack = null;
+    _sessionAccumulatedMs = 0;
+    if (playedMs < 1500) return;
+
+    RecommenderService.instance
+        .recordPlaybackTelemetry(
+      track: track,
+      playedMs: playedMs,
+      durationMs: durationMs,
+      source: src,
+    )
+        .then((skippedEarly) {
+      if (!skippedEarly && playedMs >= 20000) {
+        _lastEnjoyedTrack = track;
+      }
+      if (skippedEarly && steerQueue && !isClosed && state.queue.isNotEmpty) {
+        final anchor = _lastEnjoyedTrack;
+        if (anchor != null &&
+            anchor['videoId'] != null &&
+            anchor['videoId'] != track['videoId']) {
+          // Drop un-queued tail items beyond what is already buffered in ExoPlayer
+          // and steer upcoming radio from the last enjoyed track.
+          final keepCount =
+              (state.nativeIndexOffset + _playlist.length).clamp(0, state.queue.length);
+          final trimmedQueue = state.queue.sublist(0, keepCount);
+          _checkAndLoadRadio(
+            baseQueue: trimmedQueue,
+            overrideSeed: anchor,
+          );
+        }
+      }
+    }).catchError((_) {});
+  }
+
   Future<void> _onPlayQueue(
     AudioPlayQueue event,
     Emitter<AudioState> emit,
@@ -368,6 +441,14 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     final offset = event.startIndex;
     if (offset < 0 || offset >= queue.length) return;
     final currentTrack = queue[offset];
+    if (!event.isRecovery) {
+      _beginSessionTelemetry(currentTrack, source: 'queue');
+      // Silence previous song immediately while AudioService remains foreground-alive
+      // so audio matches the newly tapped song card right away.
+      if (player.playing) {
+        await player.pause();
+      }
+    }
     final videoId = currentTrack['videoId'];
     final resumeMs = (state.currentTrack?['videoId'] == videoId)
         ? state.resumePositionMs
@@ -485,6 +566,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       final queueIndex = state.nativeIndexOffset + index;
       if (queueIndex < state.queue.length) {
         final track = state.queue[queueIndex];
+        _beginSessionTelemetry(track, source: 'autoplay');
 
         emit(
           state
@@ -726,12 +808,99 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         } else {
           add(AudioPlayQueue(activeQueue, startIndex: nextQueueIndex));
         }
+      } else if (state.loopMode == LoopMode.all && activeQueue.isNotEmpty) {
+        add(AudioPlayQueue(activeQueue, startIndex: 0));
       } else {
         _shouldBePlaying = false;
         _syncWakeLock();
       }
     } finally {
       _isHandlingCompletion = false;
+    }
+  }
+
+  Future<void> _onToggleShuffle(
+    AudioToggleShuffle event,
+    Emitter<AudioState> emit,
+  ) async {
+    final nextShuffle = !state.shuffleEnabled;
+    emit(state.copyWith(shuffleEnabled: nextShuffle));
+
+    if (nextShuffle && state.queue.length > 2) {
+      final currIdx = _currentQueueIndex();
+      if (currIdx >= 0 && currIdx + 1 < state.queue.length) {
+        final head = state.queue.sublist(0, currIdx + 1);
+        final tail = state.queue.sublist(currIdx + 1)..shuffle();
+        final newQueue = [...head, ...tail];
+        emit(state.copyWith(queue: newQueue));
+        // Trim upcoming preloaded native items beyond current so shuffled order plays next
+        final currNative = player.currentIndex ?? 0;
+        if (_playlist.length > currNative + 1) {
+          // ignore: deprecated_member_use
+          await _playlist.removeRange(currNative + 1, _playlist.length);
+        }
+        _preloadNext(currIdx + 1, queueOverride: newQueue);
+      }
+    }
+  }
+
+  Future<void> _onCycleRepeatMode(
+    AudioCycleRepeatMode event,
+    Emitter<AudioState> emit,
+  ) async {
+    final LoopMode nextMode;
+    switch (state.loopMode) {
+      case LoopMode.off:
+        nextMode = LoopMode.all;
+        break;
+      case LoopMode.all:
+        nextMode = LoopMode.one;
+        break;
+      case LoopMode.one:
+        nextMode = LoopMode.off;
+        break;
+    }
+    await player.setLoopMode(nextMode);
+    emit(state.copyWith(loopMode: nextMode));
+  }
+
+  Future<void> _onReorderQueue(
+    AudioReorderQueue event,
+    Emitter<AudioState> emit,
+  ) async {
+    if (event.oldIndex < 0 || event.oldIndex >= state.queue.length) return;
+    int newIndex = event.newIndex;
+    if (event.oldIndex < newIndex) newIndex -= 1;
+    if (newIndex < 0 || newIndex >= state.queue.length) return;
+    if (event.oldIndex == newIndex) return;
+
+    final currIdx = _currentQueueIndex();
+    final updated = List<Map<String, String>>.from(state.queue);
+    final moved = updated.removeAt(event.oldIndex);
+    updated.insert(newIndex, moved);
+
+    int newOffset = state.nativeIndexOffset;
+    if (event.oldIndex == currIdx) {
+      // Tracked item moved
+      newOffset = state.nativeIndexOffset;
+    } else if (event.oldIndex < state.nativeIndexOffset &&
+        newIndex >= state.nativeIndexOffset) {
+      newOffset = (state.nativeIndexOffset - 1).clamp(0, updated.length - 1);
+    } else if (event.oldIndex >= state.nativeIndexOffset &&
+        newIndex < state.nativeIndexOffset) {
+      newOffset = (state.nativeIndexOffset + 1).clamp(0, updated.length - 1);
+    }
+
+    emit(state.copyWith(queue: updated, nativeIndexOffset: newOffset));
+
+    final currNative = player.currentIndex ?? 0;
+    if (_playlist.length > currNative + 1) {
+      // ignore: deprecated_member_use
+      await _playlist.removeRange(currNative + 1, _playlist.length);
+      final liveCurr = _currentQueueIndex();
+      if (liveCurr >= 0) {
+        _preloadNext(liveCurr + 1, queueOverride: updated);
+      }
     }
   }
 
@@ -812,30 +981,41 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
   Future<List<Map<String, String>>> _checkAndLoadRadio({
     List<Map<String, String>>? baseQueue,
+    Map<String, String>? overrideSeed,
   }) async {
     final activeQueue = baseQueue ?? state.queue;
     if (activeQueue.isEmpty) return activeQueue;
 
-    final lastTrack = activeQueue.last;
-    final videoId = lastTrack['videoId'];
-    if (videoId == null) return activeQueue;
+    final seedTrack = overrideSeed ?? activeQueue.last;
+    final videoId = seedTrack['videoId'];
+    if (videoId == null || videoId.isEmpty) return activeQueue;
+
+    final seedIds = <String>[videoId];
+    final enjoyedId = _lastEnjoyedTrack?['videoId'];
+    if (enjoyedId != null && enjoyedId.isNotEmpty && enjoyedId != videoId) {
+      seedIds.add(enjoyedId);
+    }
+    final activeIds = activeQueue
+        .map((e) => e['videoId'] ?? '')
+        .where((id) => id.isNotEmpty)
+        .toSet();
 
     try {
-      // Fetch Recommendations using the new multi-seed logic
       final recommendedTracks =
-          await RecommenderService.instance.getRecommendations([videoId]);
+          await RecommenderService.instance.getRecommendations(
+        seedIds,
+        currentArtist: seedTrack['artist'] ?? state.currentTrack?['artist'],
+        excludeIds: activeIds,
+        limit: 16,
+      );
       if (recommendedTracks.isNotEmpty) {
-        final startIdx =
-            (activeQueue.length - 20) < 0 ? 0 : (activeQueue.length - 20);
-        final recentVideoIds =
-            activeQueue.skip(startIdx).map((e) => e['videoId']).toSet();
         final newTracks = recommendedTracks
-            .where((t) => !recentVideoIds.contains(t['videoId']))
+            .where((t) => !activeIds.contains(t['videoId']))
             .toList();
 
         if (newTracks.isNotEmpty) {
           final updatedQueue = List<Map<String, String>>.from(activeQueue)
-            ..addAll(newTracks.take(10)); // Add next 10 recommended tracks
+            ..addAll(newTracks.take(12));
           if (!isClosed) {
             _internalEmitQueueUpdate(updatedQueue);
           }
