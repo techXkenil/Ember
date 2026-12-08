@@ -4,8 +4,10 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
 import 'package:ember_flutter/blocs/audio/audio_event.dart';
 import 'package:ember_flutter/blocs/audio/audio_state.dart';
+import 'package:ember_flutter/widgets/shared_ui.dart';
 import 'package:ember_flutter/widgets/sleep_timer_sheet.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:just_audio/just_audio.dart';
 
@@ -28,19 +30,80 @@ class FullPlayerScreen extends StatefulWidget {
 }
 
 class _FullPlayerScreenState extends State<FullPlayerScreen> {
-  final PageController _pageController = PageController(initialPage: 0);
-
   Future<Result<String>>? _lyricsFuture;
   String? _lastLyricsVideoId;
+  String? _cachedLyricsRaw;
+  List<Map<String, dynamic>> _cachedParsedLines = const [];
+  bool _cachedHasTimestamps = false;
   final DraggableScrollableController _sheetController = DraggableScrollableController();
   final Map<int, GlobalKey> _lyricKeys = {};
   int _lastActiveIndex = -1;
+  double? _dragSeekMs;
+
+  static final RegExp _tagRegex = RegExp(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]');
+  static final RegExp _metaRegex = RegExp(r'^\[(ti|ar|al|by|length|re|ve|offset):(.*)\]$', caseSensitive: false);
+  static final RegExp _inlineWordTagRegex = RegExp(r'<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>');
 
   @override
   void dispose() {
     _sheetController.dispose();
-    _pageController.dispose();
     super.dispose();
+  }
+
+  void _ensureLyricsParsed(String raw) {
+    if (_cachedLyricsRaw == raw) return;
+    _cachedLyricsRaw = raw;
+    final rawLines = raw.split(RegExp(r'\r?\n'));
+    final List<Map<String, dynamic>> timedLines = [];
+    final List<Map<String, dynamic>> plainLines = [];
+    int offsetMs = 0;
+
+    for (final rawLine in rawLines) {
+      final trimmed = rawLine.trim();
+      if (trimmed.isEmpty) continue;
+
+      final metaMatch = _metaRegex.firstMatch(trimmed);
+      if (metaMatch != null) {
+        if (metaMatch.group(1)!.toLowerCase() == 'offset') {
+          offsetMs = int.tryParse(metaMatch.group(2)!.trim()) ?? 0;
+        }
+        continue;
+      }
+
+      final matches = _tagRegex.allMatches(trimmed).toList();
+      if (matches.isNotEmpty) {
+        final text = trimmed
+            .replaceAll(_tagRegex, '')
+            .replaceAll(_inlineWordTagRegex, '')
+            .trim();
+        for (final match in matches) {
+          final min = int.parse(match.group(1)!);
+          final sec = int.parse(match.group(2)!);
+          final frac = match.group(3);
+          int ms = 0;
+          if (frac != null) {
+            ms = frac.length == 1
+                ? int.parse(frac) * 100
+                : (frac.length == 2 ? int.parse(frac) * 10 : int.parse(frac));
+          }
+          final totalMs = (min * 60 + sec) * 1000 + ms - offsetMs;
+          timedLines.add({
+            'time': Duration(milliseconds: totalMs < 0 ? 0 : totalMs),
+            'text': text,
+          });
+        }
+      } else {
+        plainLines.add({'time': null, 'text': trimmed});
+      }
+    }
+
+    _cachedHasTimestamps = timedLines.isNotEmpty;
+    if (_cachedHasTimestamps) {
+      timedLines.sort(
+        (a, b) => (a['time'] as Duration).compareTo(b['time'] as Duration),
+      );
+    }
+    _cachedParsedLines = _cachedHasTimestamps ? timedLines : plainLines;
   }
 
   Widget _buildAlbumArtSlide(Map<String, String> track, double artSize) {
@@ -61,6 +124,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
           borderRadius: BorderRadius.circular(20),
           child: CachedNetworkImage(
             imageUrl: track['artworkUrl'] ?? '',
+            memCacheWidth: 720,
             fit: BoxFit.cover,
             errorWidget: (context, error, stack) => Container(
               color: YTColors.surface,
@@ -110,6 +174,11 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                   ),
                 ],
               ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.more_vert_rounded, color: Colors.white70),
+              tooltip: 'Track Options',
+              onPressed: () => SharedUI.showTrackOptions(context, track),
             ),
           ],
         ),
@@ -193,13 +262,21 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
               stream: audioBloc.player.durationStream,
               builder: (context, durSnap) {
                 final position = posSnap.data ?? Duration.zero;
-                final duration = durSnap.data ?? Duration.zero;
+                final fallbackDur = _parseDurationString(track['duration']);
+                final rawDuration = durSnap.data ?? Duration.zero;
+                final duration = rawDuration.inMilliseconds > 0 ? rawDuration : fallbackDur;
+                final maxMs = duration.inMilliseconds.toDouble() > 0
+                    ? duration.inMilliseconds.toDouble()
+                    : 1.0;
+                final activeValueMs = (_dragSeekMs ?? position.inMilliseconds.toDouble())
+                    .clamp(0.0, maxMs);
+                final displayPosition = Duration(milliseconds: activeValueMs.round());
 
                 return Column(
                   children: [
                     SliderTheme(
-                      data: YTTheme.darkTheme.sliderTheme.copyWith(
-                        trackHeight: 2,
+                      data: Theme.of(context).sliderTheme.copyWith(
+                        trackHeight: 3,
                         thumbShape: const RoundSliderThumbShape(
                           enabledThumbRadius: 6,
                         ),
@@ -209,15 +286,20 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                       ),
                       child: Slider(
                         min: 0.0,
-                        max: duration.inMilliseconds.toDouble() > 0 ? duration.inMilliseconds.toDouble() : 1.0,
-                        value: (position.inMilliseconds.toDouble()).clamp(
-                          0.0,
-                          duration.inMilliseconds.toDouble() > 0 ? duration.inMilliseconds.toDouble() : 1.0,
-                        ),
+                        max: maxMs,
+                        value: activeValueMs,
+                        onChangeStart: (value) {
+                          setState(() => _dragSeekMs = value);
+                        },
                         onChanged: (value) {
-                          audioBloc.player.seek(
-                            Duration(milliseconds: value.round()),
-                          );
+                          setState(() => _dragSeekMs = value);
+                        },
+                        onChangeEnd: (value) async {
+                          final target = Duration(milliseconds: value.round());
+                          await audioBloc.player.seek(target);
+                          if (mounted) {
+                            setState(() => _dragSeekMs = null);
+                          }
                         },
                       ),
                     ),
@@ -227,7 +309,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(
-                            _formatDuration(position),
+                            _formatDuration(displayPosition),
                             style: const TextStyle(
                               color: YTColors.secondary,
                               fontSize: 12,
@@ -257,8 +339,15 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
             IconButton(
-              icon: const Icon(Icons.shuffle, color: YTColors.secondary),
-              onPressed: () {},
+              icon: Icon(
+                Icons.shuffle_rounded,
+                color: state.shuffleEnabled ? YTColors.primary : YTColors.secondary,
+              ),
+              tooltip: 'Shuffle',
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                audioBloc.add(AudioToggleShuffle());
+              },
             ),
             IconButton(
               icon: Icon(
@@ -266,7 +355,10 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                 color: YTColors.primary,
                 size: 40,
               ),
-              onPressed: () => audioBloc.add(AudioSeekToPrevious()),
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                audioBloc.add(AudioSeekToPrevious());
+              },
             ),
             Builder(
               builder: (context) {
@@ -275,7 +367,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                 final playing = playerState?.playing ?? false;
 
                 Widget playButton;
-                if (processingState == ProcessingState.loading || processingState == ProcessingState.buffering) {
+                if (state.isFetchingStream ||
+                    processingState == ProcessingState.loading ||
+                    processingState == ProcessingState.buffering) {
                   playButton = Container(
                     key: const ValueKey('loading'),
                     margin: const EdgeInsets.all(8.0),
@@ -291,7 +385,10 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                       color: YTColors.primary,
                     ),
                     iconSize: 72.0,
-                    onPressed: () => audioBloc.add(AudioPause()),
+                    onPressed: () {
+                      HapticFeedback.lightImpact();
+                      audioBloc.add(AudioPause());
+                    },
                   );
                 } else {
                   playButton = IconButton(
@@ -301,12 +398,15 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                       color: YTColors.primary,
                     ),
                     iconSize: 72.0,
-                    onPressed: () => audioBloc.add(AudioResume()),
+                    onPressed: () {
+                      HapticFeedback.lightImpact();
+                      audioBloc.add(AudioResume());
+                    },
                   );
                 }
 
                 return AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 250),
+                  duration: const Duration(milliseconds: 220),
                   transitionBuilder: (child, anim) => ScaleTransition(scale: anim, child: child),
                   child: playButton,
                 );
@@ -314,16 +414,46 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
             ),
             IconButton(
               icon: Icon(Icons.skip_next, color: YTColors.primary, size: 40),
-              onPressed: () => audioBloc.add(AudioSeekToNext()),
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                audioBloc.add(AudioSeekToNext());
+              },
             ),
             IconButton(
-              icon: const Icon(Icons.repeat, color: YTColors.secondary),
-              onPressed: () {},
+              icon: Icon(
+                state.loopMode == LoopMode.one
+                    ? Icons.repeat_one_rounded
+                    : Icons.repeat_rounded,
+                color: state.loopMode == LoopMode.off
+                    ? YTColors.secondary
+                    : YTColors.primary,
+              ),
+              tooltip: 'Repeat',
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                audioBloc.add(AudioCycleRepeatMode());
+              },
             ),
           ],
         ),
       ],
     );
+  }
+
+  Duration _parseDurationString(String? durationStr) {
+    if (durationStr == null || durationStr.isEmpty) return Duration.zero;
+    final parts = durationStr.split(':');
+    if (parts.length == 2) {
+      final m = int.tryParse(parts[0]) ?? 0;
+      final s = int.tryParse(parts[1]) ?? 0;
+      return Duration(minutes: m, seconds: s);
+    } else if (parts.length == 3) {
+      final h = int.tryParse(parts[0]) ?? 0;
+      final m = int.tryParse(parts[1]) ?? 0;
+      final s = int.tryParse(parts[2]) ?? 0;
+      return Duration(hours: h, minutes: m, seconds: s);
+    }
+    return Duration.zero;
   }
 
   String _formatDuration(Duration? duration) {
@@ -358,13 +488,8 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                   physics: const ClampingScrollPhysics(),
                   itemCount: audioState.queue.length,
                   onReorderItem: (oldIndex, newIndex) {
-                    if (oldIndex < newIndex) {
-                      newIndex -= 1;
-                    }
-                    final item = audioState.queue.removeAt(oldIndex);
-                    audioState.queue.insert(newIndex, item);
                     context.read<AudioBloc>().add(
-                          AudioUpdateQueue(audioState.queue),
+                          AudioReorderQueue(oldIndex, newIndex),
                         );
                   },
                   itemBuilder: (context, index) {
@@ -444,6 +569,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
             if (track != null && _lastLyricsVideoId != videoId) {
               _lastLyricsVideoId = videoId;
               _lastActiveIndex = -1;
+              _cachedLyricsRaw = null;
+              _cachedParsedLines = const [];
+              _cachedHasTimestamps = false;
               _lyricKeys.clear();
               _lyricsFuture = PythonService.lyrics(
                 videoId ?? '',
@@ -456,6 +584,14 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
             if (track == null) {
               return Scaffold(
                 backgroundColor: YTColors.background,
+                appBar: AppBar(
+                  backgroundColor: Colors.transparent,
+                  elevation: 0,
+                  leading: IconButton(
+                    icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white, size: 32),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ),
                 body: Center(
                   child: Text(
                     "No track playing",
@@ -473,16 +609,22 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
               backgroundColor: Colors.transparent,
               body: Stack(children: [
                 Positioned.fill(
-                  child: CachedNetworkImage(
-                    imageUrl: track['artworkUrl'] ?? '',
-                    fit: BoxFit.cover,
-                    errorWidget: (context, error, stackTrace) => const SizedBox(),
-                  ),
-                ),
-                Positioned.fill(
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 80, sigmaY: 80),
-                    child: Container(color: Colors.black.withValues(alpha: 0.55)),
+                  child: RepaintBoundary(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        CachedNetworkImage(
+                          imageUrl: track['artworkUrl'] ?? '',
+                          memCacheWidth: 120,
+                          fit: BoxFit.cover,
+                          errorWidget: (context, error, stackTrace) => const SizedBox(),
+                        ),
+                        BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                          child: Container(color: Colors.black.withValues(alpha: 0.58)),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 Positioned.fill(
@@ -575,7 +717,24 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                               Navigator.pop(context);
                             }
                           },
-                          child: _buildAlbumArtSlide(track, artSize),
+                          onHorizontalDragEnd: (details) {
+                            final vx = details.primaryVelocity ?? 0;
+                            if (vx < -300) {
+                              HapticFeedback.selectionClick();
+                              audioBloc.add(AudioSeekToNext());
+                            } else if (vx > 300) {
+                              HapticFeedback.selectionClick();
+                              audioBloc.add(AudioSeekToPrevious());
+                            }
+                          },
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 260),
+                            switchInCurve: Curves.easeOutCubic,
+                            child: KeyedSubtree(
+                              key: ValueKey(track['videoId'] ?? ''),
+                              child: _buildAlbumArtSlide(track, artSize),
+                            ),
+                          ),
                         ),
                       ),
                       const SizedBox(height: 12),
@@ -736,60 +895,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
 
               final result = snapshot.data;
               if (result is Success<String>) {
-                final tagRegex = RegExp(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]');
-                final metaRegex = RegExp(r'^\[(ti|ar|al|by|length|re|ve|offset):(.*)\]$', caseSensitive: false);
-                final inlineWordTagRegex = RegExp(r'<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>');
-                final rawLines = result.data.split(RegExp(r'\r?\n'));
-                final List<Map<String, dynamic>> timedLines = [];
-                final List<Map<String, dynamic>> plainLines = [];
-                int offsetMs = 0;
-
-                for (final rawLine in rawLines) {
-                  final trimmed = rawLine.trim();
-                  if (trimmed.isEmpty) continue;
-
-                  final metaMatch = metaRegex.firstMatch(trimmed);
-                  if (metaMatch != null) {
-                    if (metaMatch.group(1)!.toLowerCase() == 'offset') {
-                      offsetMs = int.tryParse(metaMatch.group(2)!.trim()) ?? 0;
-                    }
-                    continue;
-                  }
-
-                  final matches = tagRegex.allMatches(trimmed).toList();
-                  if (matches.isNotEmpty) {
-                    final text = trimmed
-                        .replaceAll(tagRegex, '')
-                        .replaceAll(inlineWordTagRegex, '')
-                        .trim();
-                    for (final match in matches) {
-                      final min = int.parse(match.group(1)!);
-                      final sec = int.parse(match.group(2)!);
-                      final frac = match.group(3);
-                      int ms = 0;
-                      if (frac != null) {
-                        ms = frac.length == 1
-                            ? int.parse(frac) * 100
-                            : (frac.length == 2 ? int.parse(frac) * 10 : int.parse(frac));
-                      }
-                      final totalMs = (min * 60 + sec) * 1000 + ms - offsetMs;
-                      timedLines.add({
-                        'time': Duration(milliseconds: totalMs < 0 ? 0 : totalMs),
-                        'text': text,
-                      });
-                    }
-                  } else {
-                    plainLines.add({'time': null, 'text': trimmed});
-                  }
-                }
-
-                final bool hasTimestamps = timedLines.isNotEmpty;
-                if (hasTimestamps) {
-                  timedLines.sort(
-                    (a, b) => (a['time'] as Duration).compareTo(b['time'] as Duration),
-                  );
-                }
-                final parsedLines = hasTimestamps ? timedLines : plainLines;
+                _ensureLyricsParsed(result.data);
+                final bool hasTimestamps = _cachedHasTimestamps;
+                final parsedLines = _cachedParsedLines;
 
                 return StreamBuilder<Duration>(
                   stream: audioBloc.player.positionStream,

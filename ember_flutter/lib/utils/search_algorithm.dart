@@ -54,10 +54,10 @@ class SearchAlgorithm {
         items.insert(0, bestMatch);
       }
 
-      // Hoist associated artists immediately under the Top Match seamlessly
+      // Hoist associated artists immediately under a top non-artist match
+      final topType = items[0]['type'] ?? 'song';
       final topArtistStr = items[0]['artist'] ?? '';
-      final validArtistIds = <String>{};
-      if (topArtistStr.isNotEmpty) {
+      if (topType != 'artist' && topArtistStr.isNotEmpty) {
         final artistNames = topArtistStr
             .split(',')
             .map((e) => e.trim().toLowerCase())
@@ -66,7 +66,6 @@ class SearchAlgorithm {
 
         final artistsToHoist = <Map<String, String>>[];
 
-        // Collect all artist matching items
         items.removeWhere((track) {
           if (track['type'] == 'artist') {
             final trackTitle = (track['title'] ?? '').toLowerCase();
@@ -75,25 +74,14 @@ class SearchAlgorithm {
                   trackTitle.contains(aName) || aName.contains(trackTitle),
             )) {
               artistsToHoist.add(track);
-              validArtistIds.add(track['browseId'] ?? track['videoId'] ?? '');
               return true;
             }
           }
           return false;
         });
 
-        // Insert hoisted artists right below the top match
         items.insertAll(1, artistsToHoist);
       }
-
-      // Remove completely unrelated artist suggestions to keep the list focused on songs
-      items.removeWhere(
-        (track) =>
-            track['type'] == 'artist' &&
-            !validArtistIds.contains(
-              track['browseId'] ?? track['videoId'] ?? '',
-            ),
-      );
     }
 
     return items;

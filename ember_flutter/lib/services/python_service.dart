@@ -74,6 +74,14 @@ class PythonService {
     await DatabaseService.instance.deleteCache('stream_url_$videoId');
   }
 
+  static Future<void> setPlaybackWakeLock(bool enabled) async {
+    try {
+      await _channel.invokeMethod('set_playback_wakelock', {
+        'enabled': enabled,
+      });
+    } catch (_) {}
+  }
+
   static Future<Result<Map<String, String?>>> getStreamUrl(
     String videoId, {
     bool forceRefresh = false,
@@ -124,6 +132,38 @@ class PythonService {
     }
   }
 
+  static const int _homeCacheTtlMs = 3 * 60 * 60 * 1000; // 3 hours
+
+  static List<Map<String, dynamic>>? _decodeHomePayload(
+    String raw, {
+    required bool enforceTtl,
+  }) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic> && decoded['data'] is List) {
+        final ts = (decoded['timestamp'] as num?)?.toInt() ?? 0;
+        if (enforceTtl &&
+            (ts <= 0 ||
+                DateTime.now().millisecondsSinceEpoch - ts > _homeCacheTtlMs)) {
+          return null;
+        }
+        return (decoded['data'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+      if (!enforceTtl && decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (e) {
+      debugPrint("Error decoding cached home: $e");
+    }
+    return null;
+  }
+
   static Future<Result<List<Map<String, dynamic>>>> getHome({
     bool forceRefresh = false,
     List<String>? recentIds,
@@ -133,12 +173,9 @@ class PythonService {
     if (!forceRefresh) {
       final cachedString = await db.getCache(_homeCacheKey);
       if (cachedString != null) {
-        try {
-          final List<dynamic> decoded = jsonDecode(cachedString);
-          final data = decoded.map((e) => e as Map<String, dynamic>).toList();
-          return Success(data);
-        } catch (e) {
-          debugPrint("Error decoding cached home: $e");
+        final cached = _decodeHomePayload(cachedString, enforceTtl: true);
+        if (cached != null && cached.isNotEmpty) {
+          return Success(cached);
         }
       }
     }
@@ -147,22 +184,29 @@ class PythonService {
       final String result = await _channel.invokeMethod('get_home', {
         'recent_ids_str': recentIds != null ? recentIds.join(',') : '',
       });
-      await db.setCache(_homeCacheKey, result); // Cache string in sqlite
       final List<dynamic> decoded = jsonDecode(result);
-      final data = decoded.map((e) => e as Map<String, dynamic>).toList();
+      final data = decoded
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      await db.setCache(
+        _homeCacheKey,
+        jsonEncode({
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+          'data': data,
+        }),
+      );
       return Success(data);
     } catch (e) {
       debugPrint("Error in getHome: $e");
-      // Fallback to cache even on error
+      // Fallback to cache even on error (ignore TTL when offline)
       final cachedString = await db.getCache(_homeCacheKey);
       if (cachedString != null) {
-        try {
-          final List<dynamic> decoded = jsonDecode(cachedString);
-          final data = decoded.map((e) => e as Map<String, dynamic>).toList();
-          return Success(data);
-        } catch (e2) {
-          return Failure("Failed to load home feed and cache is corrupted.", e);
+        final cached = _decodeHomePayload(cachedString, enforceTtl: false);
+        if (cached != null && cached.isNotEmpty) {
+          return Success(cached);
         }
+        return Failure("Failed to load home feed and cache is corrupted.", e);
       }
       return Failure(
         "Failed to load home feed. Please check your internet connection.",
@@ -245,6 +289,67 @@ class PythonService {
     } catch (e) {
       debugPrint("Error in buildAffinityGraph: $e");
       return Failure("Failed to build affinity graph.", e);
+    }
+  }
+
+  static Future<Result<Map<String, dynamic>>> analyzeTasteProfile(
+    String eventsJson,
+  ) async {
+    try {
+      final String result =
+          await _channel.invokeMethod('analyze_taste_profile', {
+        'events_json': eventsJson,
+      });
+      final decoded = jsonDecode(result) as Map<String, dynamic>;
+      return Success(decoded);
+    } catch (e) {
+      debugPrint("Error in analyzeTasteProfile: $e");
+      return Failure("Failed to analyze taste profile.", e);
+    }
+  }
+
+  static Future<Result<List<Map<String, String>>>> relatedTracks(
+    String videoId, {
+    int limit = 24,
+  }) async {
+    try {
+      final List<dynamic> result =
+          await _channel.invokeMethod('related_tracks', {
+        'videoId': videoId,
+        'limit': limit,
+      });
+      final data = result.map((e) {
+        final map = e as Map<dynamic, dynamic>;
+        return map.map(
+          (key, value) => MapEntry(key.toString(), value?.toString() ?? ''),
+        );
+      }).toList();
+      return Success(data);
+    } catch (e) {
+      debugPrint("Error in relatedTracks: $e");
+      return Failure("Failed to fetch related tracks.", e);
+    }
+  }
+
+  static Future<Result<List<Map<String, String>>>> moodMix(
+    String mood, {
+    int limit = 24,
+  }) async {
+    try {
+      final List<dynamic> result = await _channel.invokeMethod('mood_mix', {
+        'mood': mood,
+        'limit': limit,
+      });
+      final data = result.map((e) {
+        final map = e as Map<dynamic, dynamic>;
+        return map.map(
+          (key, value) => MapEntry(key.toString(), value?.toString() ?? ''),
+        );
+      }).toList();
+      return Success(data);
+    } catch (e) {
+      debugPrint("Error in moodMix: $e");
+      return Failure("Failed to load mood mix.", e);
     }
   }
 }

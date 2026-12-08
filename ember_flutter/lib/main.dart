@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
@@ -21,18 +22,17 @@ import 'package:ember_flutter/theme.dart';
 import 'package:ember_flutter/utils/update_checker.dart';
 import 'package:ember_flutter/widgets/mini_player.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:just_audio_background/just_audio_background.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await dotenv.load(fileName: ".env");
 
   await JustAudioBackground.init(
     androidNotificationChannelId: 'com.example.ember.channel.audio',
     androidNotificationChannelName: 'Ember Music',
-    androidNotificationOngoing: false,
+    androidNotificationOngoing: true,
     androidStopForegroundOnPause: false,
     androidShowNotificationBadge: true,
     androidNotificationIcon: 'drawable/ic_music_notification',
@@ -46,6 +46,7 @@ void main() async {
 
   final storageBloc = StorageBloc();
   await storageBloc.init();
+  unawaited(DatabaseService.instance.pruneExpiredCache());
 
   // Non-blocking silent background OTA check via Shorebird
   UpdateService.instance.initBackgroundUpdate();
@@ -121,6 +122,140 @@ class MainLayout extends StatefulWidget {
 
 class _MainLayoutState extends State<MainLayout> {
   int _currentIndex = 0;
+  bool _isExitDialogOpen = false;
+  StreamSubscription<bool>? _updateSub;
+
+  Future<void> _handleBackPressed() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+
+    if (_currentIndex != 0) {
+      context.read<HomeBloc>().add(const HomeSoftRefreshRequested());
+      setState(() {
+        _currentIndex = 0;
+      });
+      return;
+    }
+
+    if (_isExitDialogOpen || !mounted) return;
+    _isExitDialogOpen = true;
+    final isPlaying =
+        context.read<AudioBloc>().state.playerState?.playing ?? false;
+
+    bool shouldExit = false;
+    try {
+      shouldExit = await showDialog<bool>(
+            context: context,
+            barrierDismissible: true,
+            builder: (dialogCtx) {
+              return AlertDialog(
+                backgroundColor: YTColors.surface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                  side: BorderSide(
+                    color: Colors.white.withValues(alpha: 0.1),
+                  ),
+                ),
+                title: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: YTColors.primary.withValues(alpha: 0.16),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.whatshot_rounded,
+                        color: YTColors.primary,
+                        size: 22,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Text(
+                      'Exit Ember?',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 19,
+                      ),
+                    ),
+                  ],
+                ),
+                content: Text(
+                  isPlaying
+                      ? 'Music is currently playing. Are you sure you want to exit Ember?'
+                      : 'Are you sure you want to close Ember?',
+                  style: const TextStyle(
+                    color: YTColors.secondary,
+                    fontSize: 14,
+                    height: 1.4,
+                  ),
+                ),
+                actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(dialogCtx).pop(false),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white70,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 10,
+                      ),
+                    ),
+                    child: const Text(
+                      'Stay',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  ElevatedButton(
+                    onPressed: () => Navigator.of(dialogCtx).pop(true),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: YTColors.primary,
+                      foregroundColor: Colors.black,
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 22,
+                        vertical: 10,
+                      ),
+                    ),
+                    child: const Text(
+                      'Exit',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ) ??
+          false;
+    } finally {
+      _isExitDialogOpen = false;
+    }
+
+    if (shouldExit && mounted) {
+      await SystemNavigator.pop();
+    }
+  }
+
+  Future<void> _requestBackgroundPlaybackPermissions() async {
+    try {
+      final notifStatus = await Permission.notification.status;
+      if (notifStatus.isDenied) {
+        await Permission.notification.request();
+      }
+      final prompted =
+          await DatabaseService.instance.getCache('battery_opt_prompted');
+      if (prompted == null) {
+        await DatabaseService.instance.setCache('battery_opt_prompted', 'true');
+        final batteryStatus = await Permission.ignoreBatteryOptimizations.status;
+        if (!batteryStatus.isGranted) {
+          await Permission.ignoreBatteryOptimizations.request();
+        }
+      }
+    } catch (_) {}
+  }
 
   @override
   void initState() {
@@ -128,15 +263,11 @@ class _MainLayoutState extends State<MainLayout> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       UpdateChecker.checkForUpdate(context);
       if (Platform.isAndroid) {
-        Permission.notification.status.then((status) {
-          if (status.isDenied) {
-            Permission.notification.request();
-          }
-        });
+        _requestBackgroundPlaybackPermissions();
       }
     });
 
-    UpdateService.instance.onUpdateReady.listen((ready) {
+    _updateSub = UpdateService.instance.onUpdateReady.listen((ready) {
       if (ready && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -161,10 +292,22 @@ class _MainLayoutState extends State<MainLayout> {
   }
 
   @override
+  void dispose() {
+    _updateSub?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return BlocBuilder<ThemeCubit, EmberThemeOption>(
         builder: (context, themeOption) {
-      return Scaffold(
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, result) {
+          if (didPop) return;
+          _handleBackPressed();
+        },
+        child: Scaffold(
         backgroundColor: YTColors.background,
         extendBody: true,
         body: BlocBuilder<AudioBloc, AudioState>(
@@ -230,6 +373,18 @@ class _MainLayoutState extends State<MainLayout> {
                           actions: [
                             IconButton(
                               icon: const Icon(
+                                Icons.search_rounded,
+                                color: Colors.white,
+                              ),
+                              tooltip: 'Search',
+                              onPressed: () {
+                                setState(() {
+                                  _currentIndex = 1;
+                                });
+                              },
+                            ),
+                            IconButton(
+                              icon: const Icon(
                                 Icons.settings_outlined,
                                 color: Colors.white70,
                               ),
@@ -268,6 +423,11 @@ class _MainLayoutState extends State<MainLayout> {
                   type: BottomNavigationBarType.fixed,
                   currentIndex: _currentIndex,
                   onTap: (index) {
+                    if (index == 0 && _currentIndex != 0) {
+                      context.read<HomeBloc>().add(
+                            const HomeSoftRefreshRequested(),
+                          );
+                    }
                     setState(() {
                       _currentIndex = index;
                     });
@@ -299,6 +459,7 @@ class _MainLayoutState extends State<MainLayout> {
             ),
           ],
         ),
+      ),
       );
     });
   }

@@ -6,19 +6,21 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:ember_flutter/services/update_service.dart';
 
 class UpdateChecker {
-  static const String _repoUrl = 'https://api.github.com/repos/AIwolfie/Ember/contents/Android_APK';
+  static const String _repoUrl = 'https://api.github.com/repos/techXkenil/Ember/contents/Android_APK';
 
   static Future<void> checkForUpdate(BuildContext context) async {
     try {
       final packageInfo = await PackageInfo.fromPlatform();
       final currentVersion = packageInfo.version;
 
-      final response = await http.get(Uri.parse(_repoUrl));
+      final response = await http
+          .get(Uri.parse(_repoUrl))
+          .timeout(const Duration(seconds: 10));
       if (response.statusCode == 200) {
         final List<dynamic> files = jsonDecode(response.body);
 
         String latestVersion = '0.0.0';
-        String downloadUrl = 'https://github.com/AIwolfie/Ember/raw/main/Android_APK/Ember_Latest.apk';
+        String downloadUrl = 'https://github.com/techXkenil/Ember/raw/main/Android_APK/Ember_Latest.apk';
 
         for (var file in files) {
           final String name = file['name'] as String;

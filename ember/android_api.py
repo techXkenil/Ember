@@ -9,44 +9,48 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any, Dict, List, Optional
 
 try:
     from .catalog import CatalogSource
     from .models import Song
-    from .stream import StreamResolver
+    from .stream import StreamCache, StreamResolver
 except ImportError:
     from catalog import CatalogSource
     from models import Song
-    from stream import StreamResolver
+    from stream import StreamCache, StreamResolver
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("android_api")
 
 try:
-    from .recommendation_engine import analyze_history
+    from .recommendation_engine import analyze_history, analyze_taste_profile as _analyze_taste
 except ImportError:
     try:
-        from recommendation_engine import analyze_history
+        from recommendation_engine import analyze_history, analyze_taste_profile as _analyze_taste
     except ImportError:
         def analyze_history(h): return "{}"
+        def _analyze_taste(h): return "{}"
 
-_catalog: Optional[CatalogSource] = None
-_stream_resolver: Optional[StreamResolver] = None
+_thread_local = threading.local()
+_shared_stream_cache = StreamCache()
 
 
 def _get_catalog() -> CatalogSource:
-    global _catalog
-    if _catalog is None:
-        _catalog = CatalogSource()
-    return _catalog
+    cat = getattr(_thread_local, "catalog", None)
+    if cat is None:
+        cat = CatalogSource()
+        _thread_local.catalog = cat
+    return cat
 
 
 def _get_stream_resolver() -> StreamResolver:
-    global _stream_resolver
-    if _stream_resolver is None:
-        _stream_resolver = StreamResolver()
-    return _stream_resolver
+    resolver = getattr(_thread_local, "stream_resolver", None)
+    if resolver is None:
+        resolver = StreamResolver(cache=_shared_stream_cache)
+        _thread_local.stream_resolver = resolver
+    return resolver
 
 
 def _song_to_dict(song: Song) -> Dict[str, str]:
@@ -118,8 +122,8 @@ def get_stream_url(video_id: str, force_refresh: bool = False) -> Dict[str, str]
         return {"url": "", "format": "", "error": str(exc)}
 
 
-def get_home(*args: Any, **kwargs: Any) -> str:
-    """Fetch YTMusic home feed sections and return serialized JSON."""
+def get_home(recent_ids_str: str = "", *args: Any, **kwargs: Any) -> str:
+    """Fetch YTMusic home feed sections plus optional seed-related tracks."""
     try:
         cat = _get_catalog()
         sections_raw = cat.home(limit=10)
@@ -144,6 +148,18 @@ def get_home(*args: Any, **kwargs: Any) -> str:
                     })
             if tracks:
                 out_sections.append({"title": title, "tracks": tracks})
+
+        recent_ids = [r.strip() for r in (recent_ids_str or "").split(",") if r.strip()]
+        if recent_ids:
+            try:
+                related = cat.song_related(recent_ids[0], limit=16)
+                if related:
+                    out_sections.append({
+                        "title": "Inspired by your recent listens",
+                        "tracks": [_song_to_dict(s) for s in related if s and s.video_id],
+                    })
+            except Exception:
+                pass
 
         # Fallback if home feed returns empty sections
         if not out_sections:
@@ -235,4 +251,41 @@ def build_affinity_graph(history_json: str) -> str:
     except Exception as exc:
         log.error("build_affinity_graph failed: %s", exc)
         return "{}"
+
+
+def analyze_taste_profile(events_json: str) -> str:
+    """Analyze timestamped play events into graph, affinities, time buckets, and clusters."""
+    if not events_json:
+        return "{}"
+    try:
+        return _analyze_taste(events_json)
+    except Exception as exc:
+        log.error("analyze_taste_profile failed: %s", exc)
+        return "{}"
+
+
+def related_tracks(video_id: str, limit: int = 24) -> List[Dict[str, str]]:
+    """Fetch YouTube Music related tracks for deeper discovery."""
+    if not video_id or not video_id.strip():
+        return []
+    try:
+        cat = _get_catalog()
+        results = cat.song_related(video_id.strip(), limit=int(limit))
+        return [_song_to_dict(s) for s in results if s and s.video_id]
+    except Exception as exc:
+        log.error("related_tracks failed for %r: %s", video_id, exc)
+        return []
+
+
+def mood_mix(mood: str, limit: int = 24) -> List[Dict[str, str]]:
+    """Fetch curated YouTube Music mood playlist tracks."""
+    if not mood or not mood.strip():
+        return []
+    try:
+        cat = _get_catalog()
+        results = cat.mood_tracks(mood.strip(), limit=int(limit))
+        return [_song_to_dict(s) for s in results if s and s.video_id]
+    except Exception as exc:
+        log.error("mood_mix failed for %r: %s", mood, exc)
+        return []
 

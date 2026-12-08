@@ -148,7 +148,7 @@ class CatalogSource:
         seen = {seed_id}
 
         def _do_watch() -> Dict[str, Any]:
-            return self.api.get_watch_playlist(videoId=seed_id, limit=limit)
+            return self.api.get_watch_playlist(videoId=seed_id, limit=limit, radio=True)
 
         try:
             watch = _with_retry(
@@ -170,6 +170,155 @@ class CatalogSource:
 
         log.debug("radio for %s -> %d track(s)", seed_id, len(related))
         return related
+
+    def song_related(self, seed_id: str, limit: int = 24) -> List[Song]:
+        """Fetch deeper 'You might also like' tracks via YTMusic get_song_related."""
+        seed_id = (seed_id or "").strip()
+        if not seed_id:
+            return []
+        try:
+            watch = _with_retry(
+                lambda: self.api.get_watch_playlist(videoId=seed_id, limit=10),
+                max_attempts=2,
+                base_delay=0.5,
+                operation_name=f"watch_related({seed_id})",
+            )
+            related_id = watch.get("related")
+            if not related_id:
+                return self.similar(seed_id, limit=limit)
+            shelves = _with_retry(
+                lambda: self.api.get_song_related(related_id),
+                max_attempts=2,
+                base_delay=0.5,
+                operation_name=f"song_related({related_id})",
+            )
+        except Exception as exc:
+            log.warning("song_related failed for %s: %s", seed_id, exc)
+            return []
+
+        songs: List[Song] = []
+        seen = {seed_id}
+        per_shelf_lists: List[List[Song]] = []
+        for shelf in shelves or []:
+            if not isinstance(shelf, dict):
+                continue
+            shelf_songs: List[Song] = []
+            for item in shelf.get("contents") or []:
+                if not isinstance(item, dict) or not item.get("videoId"):
+                    continue
+                song = self._build(item)
+                if song and song.video_id and song.video_id not in seen:
+                    seen.add(song.video_id)
+                    shelf_songs.append(song)
+                    if len(shelf_songs) >= limit:
+                        break
+            if shelf_songs:
+                per_shelf_lists.append(shelf_songs)
+
+        # Interleave across related shelves for balanced discovery
+        idx = 0
+        while len(songs) < limit and any(idx < len(lst) for lst in per_shelf_lists):
+            for lst in per_shelf_lists:
+                if idx < len(lst):
+                    songs.append(lst[idx])
+                    if len(songs) >= limit:
+                        break
+            idx += 1
+
+        if len(songs) < limit // 2:
+            for extra in self.similar(seed_id, limit=limit):
+                if extra.video_id and extra.video_id not in seen:
+                    seen.add(extra.video_id)
+                    songs.append(extra)
+                    if len(songs) >= limit:
+                        break
+        return songs
+
+    def mood_tracks(self, mood: str, limit: int = 24) -> List[Song]:
+        """Fetch tracks from YouTube Music curated mood playlists matching `mood`."""
+        mood_clean = (mood or "").strip()
+        if not mood_clean:
+            return []
+        alias_map = {
+            "relax": "chill",
+            "chill": "chill",
+            "workout": "workout",
+            "energize": "energize",
+            "commute": "commute",
+            "focus": "focus",
+            "party": "party",
+            "feel good": "feel good",
+            "sleep": "sleep",
+            "romance": "romance",
+            "sad": "sad",
+        }
+        target = alias_map.get(mood_clean.lower(), mood_clean.lower())
+        try:
+            cats = _with_retry(
+                lambda: self.api.get_mood_categories(),
+                max_attempts=2,
+                base_delay=0.5,
+                operation_name="mood_categories",
+            )
+            matched_params = None
+            for entries in (cats or {}).values():
+                for entry in entries or []:
+                    title = str(entry.get("title") or "").strip().lower()
+                    if title == target or target in title:
+                        matched_params = entry.get("params")
+                        break
+                if matched_params:
+                    break
+
+            if matched_params:
+                playlists = _with_retry(
+                    lambda: self.api.get_mood_playlists(matched_params),
+                    max_attempts=2,
+                    base_delay=0.5,
+                    operation_name=f"mood_playlists({mood_clean})",
+                )
+                import random
+                valid_pls = [p for p in (playlists or []) if isinstance(p, dict) and p.get("playlistId")]
+                if valid_pls:
+                    pool = valid_pls[: min(5, len(valid_pls))]
+                    sample_count = min(2, len(pool))
+                    picked_pls = random.sample(pool, sample_count)
+                    per_pl_songs: List[List[Song]] = []
+                    seen = set()
+                    for picked in picked_pls:
+                        try:
+                            pl_data = _with_retry(
+                                lambda pid=picked["playlistId"]: self.api.get_playlist(pid, limit=limit),
+                                max_attempts=2,
+                                base_delay=0.5,
+                                operation_name=f"mood_playlist({picked['playlistId']})",
+                            )
+                            pl_songs: List[Song] = []
+                            for item in (pl_data or {}).get("tracks") or []:
+                                song = self._build(item)
+                                if song and song.video_id and song.video_id not in seen:
+                                    seen.add(song.video_id)
+                                    pl_songs.append(song)
+                            if pl_songs:
+                                per_pl_songs.append(pl_songs)
+                        except Exception as inner_exc:
+                            log.warning("mood playlist %s fetch failed: %s", picked.get("playlistId"), inner_exc)
+
+                    songs: List[Song] = []
+                    idx = 0
+                    while len(songs) < limit and any(idx < len(lst) for lst in per_pl_songs):
+                        for lst in per_pl_songs:
+                            if idx < len(lst):
+                                songs.append(lst[idx])
+                                if len(songs) >= limit:
+                                    break
+                        idx += 1
+                    if songs:
+                        return songs[:limit]
+        except Exception as exc:
+            log.warning("mood_tracks failed for %r: %s", mood_clean, exc)
+
+        return self.search(f"{mood_clean} hits", filter_type="songs", limit=limit)
 
     def lyrics(
         self,

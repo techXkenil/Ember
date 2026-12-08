@@ -91,3 +91,15 @@ class AudioSetResumeState extends AudioEvent {
   @override
   List<Object?> get props => [track, positionMs];
 }
+
+class AudioToggleShuffle extends AudioEvent {}
+
+class AudioCycleRepeatMode extends AudioEvent {}
+
+class AudioReorderQueue extends AudioEvent {
+  final int oldIndex;
+  final int newIndex;
+  const AudioReorderQueue(this.oldIndex, this.newIndex);
+  @override
+  List<Object?> get props => [oldIndex, newIndex];
+}

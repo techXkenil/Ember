@@ -1,5 +1,7 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:easy_debounce/easy_debounce.dart';
+import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
+import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:shimmer/shimmer.dart';
@@ -28,6 +30,7 @@ class _SearchScreenState extends State<SearchScreen> {
   bool _isLoading = false;
   bool _hasSearched = false;
   String _currentFilter = 'All';
+  int _searchGen = 0;
 
   final List<String> _filters = [
     'All',
@@ -45,6 +48,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Future<void> _performSearch(String query) async {
     if (query.trim().isEmpty) return;
+    final gen = ++_searchGen;
     context.read<StorageBloc>().add(StorageAddSearch(query));
 
     setState(() {
@@ -53,7 +57,6 @@ class _SearchScreenState extends State<SearchScreen> {
       _results = [];
     });
 
-    // Remove plural for the api if needed, e.g., 'albums' -> 'albums' is usually fine for ytmusicapi
     String? filterKey;
     if (_currentFilter != 'All') {
       filterKey = _currentFilter.toLowerCase();
@@ -64,45 +67,49 @@ class _SearchScreenState extends State<SearchScreen> {
       filterType: filterKey,
     );
 
-    if (mounted) {
-      if (result is Success<List<Map<String, String>>>) {
-        setState(() {
-          final items = result.data.map((e) => Map<String, String>.from(e)).toList();
-          _results = SearchAlgorithm.optimizeResults(items, query);
-          _isLoading = false;
-        });
-      } else if (result is Failure<List<Map<String, String>>>) {
-        setState(() {
-          _results = [];
-          _isLoading = false;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(result.message),
-            backgroundColor: Colors.redAccent,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
+    if (!mounted || gen != _searchGen) return;
+
+    if (result is Success<List<Map<String, String>>>) {
+      setState(() {
+        final items = result.data.map((e) => Map<String, String>.from(e)).toList();
+        _results = SearchAlgorithm.optimizeResults(items, query);
+        _isLoading = false;
+      });
+    } else if (result is Failure<List<Map<String, String>>>) {
+      setState(() {
+        _results = [];
+        _isLoading = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(result.message),
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
     }
   }
 
   void _onSearchChanged(String query) {
     if (query.trim().isEmpty) {
+      _searchGen++;
+      EasyDebounce.cancel('search-debounce');
       setState(() {
         _hasSearched = false;
+        _isLoading = false;
         _results = [];
       });
       return;
     }
     EasyDebounce.debounce(
       'search-debounce',
-      const Duration(milliseconds: 700),
+      const Duration(milliseconds: 420),
       () => _performSearch(query),
     );
   }
 
   void _handleResultTap(Map<String, String> track, String type) {
+    FocusScope.of(context).unfocus();
     if (type == 'artist') {
       Navigator.push(
         context,
@@ -147,11 +154,9 @@ class _SearchScreenState extends State<SearchScreen> {
         automaticallyImplyLeading: false, // No leading back button needed in main search tab
         title: Padding(
           padding: const EdgeInsets.only(right: 16.0),
-          child: Hero(
-            tag: 'search_bar',
-            child: Material(
-              color: Colors.transparent,
-              child: Container(
+          child: Material(
+            color: Colors.transparent,
+            child: Container(
                 height: 48,
                 decoration: BoxDecoration(
                   color: Colors.white.withValues(alpha: 0.08),
@@ -162,7 +167,7 @@ class _SearchScreenState extends State<SearchScreen> {
                     Expanded(
                       child: TextField(
                         controller: _searchController,
-                        autofocus: true,
+                        autofocus: false,
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 16,
@@ -218,7 +223,6 @@ class _SearchScreenState extends State<SearchScreen> {
               ),
             ),
           ),
-        ),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(56),
           child: Container(
@@ -439,111 +443,146 @@ class _TopResultCard extends StatelessWidget {
     bool isArtist = type == 'artist';
     bool showPlayOverlay = type == 'song' || type == 'video' || type == 'album' || type == 'playlist';
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16.0),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: () => onTap(track, type),
-          borderRadius: BorderRadius.circular(20),
-          highlightColor: Colors.white10,
-          child: Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: YTColors.surfaceLight,
+    return BlocBuilder<AudioBloc, AudioState>(
+      builder: (context, audioState) {
+        final isActive = (type == 'song' || type == 'video') &&
+            (track['videoId'] ?? '').isNotEmpty &&
+            audioState.currentTrack?['videoId'] == track['videoId'];
+        final isPlaying = audioState.playerState?.playing ?? false;
+        final isBusy = audioState.isFetchingStream;
+
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16.0),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: () => onTap(track, type),
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white10),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Stack(
-                  alignment: Alignment.center,
+              highlightColor: Colors.white10,
+              child: Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: YTColors.surfaceLight,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: isActive ? YTColors.primary.withValues(alpha: 0.7) : Colors.white10,
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(isArtist ? 44 : 12),
-                      child: CachedNetworkImage(
-                        imageUrl: track['artworkUrl'] ?? '',
-                        width: 88,
-                        height: 88,
-                        fit: BoxFit.cover,
-                        placeholder: (c, u) => Container(
-                          width: 88,
-                          height: 88,
-                          color: Colors.black26,
-                        ),
-                        errorWidget: (c, e, s) => Container(
-                          width: 88,
-                          height: 88,
-                          color: Colors.black26,
-                          child: const Icon(
-                            Icons.music_note,
-                            color: Colors.white54,
-                            size: 32,
+                    Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(isArtist ? 44 : 12),
+                          child: CachedNetworkImage(
+                            imageUrl: track['artworkUrl'] ?? '',
+                            width: 88,
+                            height: 88,
+                            memCacheWidth: 240,
+                            fit: BoxFit.cover,
+                            placeholder: (c, u) => Container(
+                              width: 88,
+                              height: 88,
+                              color: Colors.black26,
+                            ),
+                            errorWidget: (c, e, s) => Container(
+                              width: 88,
+                              height: 88,
+                              color: Colors.black26,
+                              child: const Icon(
+                                Icons.music_note,
+                                color: Colors.white54,
+                                size: 32,
+                              ),
+                            ),
                           ),
                         ),
+                        if (isActive)
+                          Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.72),
+                              shape: BoxShape.circle,
+                            ),
+                            child: isBusy
+                                ? Padding(
+                                    padding: const EdgeInsets.all(10),
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      color: YTColors.primary,
+                                    ),
+                                  )
+                                : Icon(
+                                    isPlaying ? Icons.equalizer : Icons.pause_rounded,
+                                    color: YTColors.primary,
+                                    size: 22,
+                                  ),
+                          )
+                        else if (showPlayOverlay)
+                          Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.6),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(
+                              Icons.play_arrow,
+                              color: Colors.white,
+                              size: 22,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            track['title'] ?? 'Unknown',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: isActive ? YTColors.primary : Colors.white,
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              height: 1.2,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            SearchAlgorithm.getSubtitle(
+                              track,
+                              type,
+                              isTopCard: true,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    if (showPlayOverlay)
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.6),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.play_arrow,
-                          color: Colors.white,
-                          size: 22,
-                        ),
+                    if (type == 'song' || type == 'video')
+                      IconButton(
+                        icon: const Icon(Icons.more_vert, color: Colors.white70),
+                        onPressed: () => SharedUI.showTrackOptions(context, track),
                       ),
                   ],
                 ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        track['title'] ?? 'Unknown',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          height: 1.2,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        SearchAlgorithm.getSubtitle(
-                          track,
-                          type,
-                          isTopCard: true,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (type == 'song' || type == 'video')
-                  IconButton(
-                    icon: const Icon(Icons.more_vert, color: Colors.white70),
-                    onPressed: () => SharedUI.showTrackOptions(context, track),
-                  ),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
@@ -562,96 +601,137 @@ class _StandardListItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     bool isArtist = type == 'artist';
-    return InkWell(
-      onTap: () => onTap(track, type),
-      onLongPress: (type == 'song' || type == 'video') ? () => SharedUI.showTrackOptions(context, track) : null,
-      splashColor: Colors.white12,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(isArtist ? 28 : 8),
-              child: CachedNetworkImage(
-                imageUrl: track['artworkUrl'] ?? '',
-                width: 56,
-                height: 56,
-                fit: BoxFit.cover,
-                placeholder: (c, u) => Container(
-                  width: 56,
-                  height: 56,
-                  color: YTColors.surfaceLight,
-                ),
-                errorWidget: (c, e, s) => Container(
-                  width: 56,
-                  height: 56,
-                  color: YTColors.surface,
-                  child: const Icon(Icons.music_note, color: Colors.white54),
-                ),
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    track['title'] ?? 'Unknown',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
+    return BlocBuilder<AudioBloc, AudioState>(
+      builder: (context, audioState) {
+        final isActive = (type == 'song' || type == 'video') &&
+            (track['videoId'] ?? '').isNotEmpty &&
+            audioState.currentTrack?['videoId'] == track['videoId'];
+        final isPlaying = audioState.playerState?.playing ?? false;
+        final isBusy = audioState.isFetchingStream;
+
+        return InkWell(
+          onTap: () => onTap(track, type),
+          onLongPress: (type == 'song' || type == 'video') ? () => SharedUI.showTrackOptions(context, track) : null,
+          splashColor: Colors.white12,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              children: [
+                Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(isArtist ? 28 : 8),
+                      child: CachedNetworkImage(
+                        imageUrl: track['artworkUrl'] ?? '',
+                        width: 56,
+                        height: 56,
+                        memCacheWidth: 160,
+                        fit: BoxFit.cover,
+                        placeholder: (c, u) => Container(
+                          width: 56,
+                          height: 56,
+                          color: YTColors.surfaceLight,
+                        ),
+                        errorWidget: (c, e, s) => Container(
+                          width: 56,
+                          height: 56,
+                          color: YTColors.surface,
+                          child: const Icon(Icons.music_note, color: Colors.white54),
+                        ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 4),
-                  Row(
+                    if (isActive)
+                      Container(
+                        width: 56,
+                        height: 56,
+                        decoration: BoxDecoration(
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Center(
+                          child: isBusy
+                              ? SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: YTColors.primary,
+                                  ),
+                                )
+                              : Icon(
+                                  isPlaying ? Icons.equalizer : Icons.pause_rounded,
+                                  color: YTColors.primary,
+                                  size: 24,
+                                ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (type == 'song' || type == 'video')
-                        const Icon(
-                          Icons.music_note,
-                          size: 14,
-                          color: YTColors.secondary,
+                      Text(
+                        track['title'] ?? 'Unknown',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: isActive ? YTColors.primary : Colors.white,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
                         ),
-                      if (type == 'song' || type == 'video') const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          SearchAlgorithm.getSubtitle(
-                            track,
-                            type,
-                            isTopCard: false,
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          if (type == 'song' || type == 'video')
+                            Icon(
+                              Icons.music_note,
+                              size: 14,
+                              color: isActive ? YTColors.primary : YTColors.secondary,
+                            ),
+                          if (type == 'song' || type == 'video') const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              SearchAlgorithm.getSubtitle(
+                                track,
+                                type,
+                                isTopCard: false,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: YTColors.secondary,
+                                fontSize: 14,
+                              ),
+                            ),
                           ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: YTColors.secondary,
-                            fontSize: 14,
-                          ),
-                        ),
+                        ],
                       ),
                     ],
                   ),
-                ],
-              ),
-            ),
-            if (type == 'song' || type == 'video')
-              IconButton(
-                icon: const Icon(Icons.more_vert, color: Colors.white54),
-                onPressed: () => SharedUI.showTrackOptions(context, track),
-              ),
-            if (isArtist)
-              const Padding(
-                padding: EdgeInsets.only(right: 8.0, left: 8.0),
-                child: Icon(
-                  Icons.arrow_forward_ios,
-                  color: Colors.white24,
-                  size: 16,
                 ),
-              ),
-          ],
-        ),
-      ),
+                if (type == 'song' || type == 'video')
+                  IconButton(
+                    icon: const Icon(Icons.more_vert, color: Colors.white54),
+                    onPressed: () => SharedUI.showTrackOptions(context, track),
+                  ),
+                if (isArtist)
+                  const Padding(
+                    padding: EdgeInsets.only(right: 8.0, left: 8.0),
+                    child: Icon(
+                      Icons.arrow_forward_ios,
+                      color: Colors.white24,
+                      size: 16,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }
