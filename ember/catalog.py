@@ -198,18 +198,40 @@ class CatalogSource:
 
         songs: List[Song] = []
         seen = {seed_id}
+        per_shelf_lists: List[List[Song]] = []
         for shelf in shelves or []:
             if not isinstance(shelf, dict):
                 continue
+            shelf_songs: List[Song] = []
             for item in shelf.get("contents") or []:
                 if not isinstance(item, dict) or not item.get("videoId"):
                     continue
                 song = self._build(item)
                 if song and song.video_id and song.video_id not in seen:
                     seen.add(song.video_id)
-                    songs.append(song)
+                    shelf_songs.append(song)
+                    if len(shelf_songs) >= limit:
+                        break
+            if shelf_songs:
+                per_shelf_lists.append(shelf_songs)
+
+        # Interleave across related shelves for balanced discovery
+        idx = 0
+        while len(songs) < limit and any(idx < len(lst) for lst in per_shelf_lists):
+            for lst in per_shelf_lists:
+                if idx < len(lst):
+                    songs.append(lst[idx])
                     if len(songs) >= limit:
-                        return songs
+                        break
+            idx += 1
+
+        if len(songs) < limit // 2:
+            for extra in self.similar(seed_id, limit=limit):
+                if extra.video_id and extra.video_id not in seen:
+                    seen.add(extra.video_id)
+                    songs.append(extra)
+                    if len(songs) >= limit:
+                        break
         return songs
 
     def mood_tracks(self, mood: str, limit: int = 24) -> List[Song]:
@@ -225,6 +247,10 @@ class CatalogSource:
             "commute": "commute",
             "focus": "focus",
             "party": "party",
+            "feel good": "feel good",
+            "sleep": "sleep",
+            "romance": "romance",
+            "sad": "sad",
         }
         target = alias_map.get(mood_clean.lower(), mood_clean.lower())
         try:
@@ -254,20 +280,39 @@ class CatalogSource:
                 import random
                 valid_pls = [p for p in (playlists or []) if isinstance(p, dict) and p.get("playlistId")]
                 if valid_pls:
-                    picked = random.choice(valid_pls[: min(4, len(valid_pls))])
-                    pl_data = _with_retry(
-                        lambda: self.api.get_playlist(picked["playlistId"], limit=limit),
-                        max_attempts=2,
-                        base_delay=0.5,
-                        operation_name=f"mood_playlist({picked['playlistId']})",
-                    )
-                    songs: List[Song] = []
+                    pool = valid_pls[: min(5, len(valid_pls))]
+                    sample_count = min(2, len(pool))
+                    picked_pls = random.sample(pool, sample_count)
+                    per_pl_songs: List[List[Song]] = []
                     seen = set()
-                    for item in (pl_data or {}).get("tracks") or []:
-                        song = self._build(item)
-                        if song and song.video_id and song.video_id not in seen:
-                            seen.add(song.video_id)
-                            songs.append(song)
+                    for picked in picked_pls:
+                        try:
+                            pl_data = _with_retry(
+                                lambda pid=picked["playlistId"]: self.api.get_playlist(pid, limit=limit),
+                                max_attempts=2,
+                                base_delay=0.5,
+                                operation_name=f"mood_playlist({picked['playlistId']})",
+                            )
+                            pl_songs: List[Song] = []
+                            for item in (pl_data or {}).get("tracks") or []:
+                                song = self._build(item)
+                                if song and song.video_id and song.video_id not in seen:
+                                    seen.add(song.video_id)
+                                    pl_songs.append(song)
+                            if pl_songs:
+                                per_pl_songs.append(pl_songs)
+                        except Exception as inner_exc:
+                            log.warning("mood playlist %s fetch failed: %s", picked.get("playlistId"), inner_exc)
+
+                    songs: List[Song] = []
+                    idx = 0
+                    while len(songs) < limit and any(idx < len(lst) for lst in per_pl_songs):
+                        for lst in per_pl_songs:
+                            if idx < len(lst):
+                                songs.append(lst[idx])
+                                if len(songs) >= limit:
+                                    break
+                        idx += 1
                     if songs:
                         return songs[:limit]
         except Exception as exc:

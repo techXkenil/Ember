@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:flutter/material.dart';
@@ -224,6 +222,7 @@ class _MiniPlayerState extends State<MiniPlayer>
             imageUrl: track['artworkUrl'] ?? '',
             width: 44,
             height: 44,
+            memCacheWidth: 120,
             fit: BoxFit.cover,
             placeholder: (c, u) => Container(
               width: 44,
@@ -327,8 +326,35 @@ class _MiniPlayerState extends State<MiniPlayer>
                 // Swipe up
                 _openFullPlayer(context);
               } else if (details.primaryVelocity! > 300) {
-                // Swipe down to dismiss
+                // Swipe down to dismiss with Undo support
+                final prevQueue = List<Map<String, String>>.from(state.queue);
+                final prevIdx = queueIndex >= 0 ? queueIndex : 0;
+                final prevPos = audioBloc.player.position;
                 audioBloc.add(AudioClear());
+                if (prevQueue.isNotEmpty) {
+                  ScaffoldMessenger.of(context)
+                    ..hideCurrentSnackBar()
+                    ..showSnackBar(
+                      SnackBar(
+                        content: const Text('Cleared playback queue'),
+                        behavior: SnackBarBehavior.floating,
+                        duration: const Duration(seconds: 3),
+                        action: SnackBarAction(
+                          label: 'Undo',
+                          textColor: YTColors.primary,
+                          onPressed: () {
+                            audioBloc.add(
+                              AudioPlayQueue(
+                                prevQueue,
+                                startIndex: prevIdx,
+                                initialPosition: prevPos,
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    );
+                }
               }
             }
           },
@@ -347,14 +373,12 @@ class _MiniPlayerState extends State<MiniPlayer>
           onHorizontalDragCancel: _onHorizontalDragCancel,
           onTap: () => _openFullPlayer(context),
           child: ClipRect(
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 16.0, sigmaY: 16.0),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 280),
-                curve: Curves.easeOut,
-                color: state.dominantColor?.withValues(alpha: 0.75) ??
-                    YTColors.surface.withValues(alpha: 0.85),
-                height: 64,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOut,
+              color: state.dominantColor?.withValues(alpha: 0.88) ??
+                  YTColors.surface.withValues(alpha: 0.94),
+              height: 64,
                 child: Stack(
                   children: [
                     Padding(
@@ -468,9 +492,9 @@ class _MiniPlayerState extends State<MiniPlayer>
                               return IconButton(
                                 icon: Icon(
                                   isFav
-                                      ? Icons.thumb_up
-                                      : Icons.thumb_up_outlined,
-                                  color: YTColors.primary,
+                                      ? Icons.favorite
+                                      : Icons.favorite_border,
+                                  color: isFav ? Colors.redAccent : YTColors.primary,
                                   size: 20,
                                 ),
                               onPressed: () {
@@ -597,7 +621,6 @@ class _MiniPlayerState extends State<MiniPlayer>
                   ],
                 ),
               ),
-            ),
           ),
         );
       },

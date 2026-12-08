@@ -10,11 +10,25 @@ class RecommenderService {
   static final RecommenderService instance = RecommenderService._init();
   RecommenderService._init();
 
-  static final RegExp _topicRegex = RegExp(r'\s*-\s*Topic$', caseSensitive: false);
+  static final RegExp _topicRegex =
+      RegExp(r'\s*-\s*Topic$', caseSensitive: false);
   static final RegExp _splitRegex = RegExp(
     r'\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b|\bx\b)\s*',
     caseSensitive: false,
   );
+  static final RegExp _bracketedTagRegex = RegExp(
+    r'\s*[\(\[][^\)\]]*(?:official|video|audio|lyric|lyrics|visualizer|hd|4k|hq|remaster|remastered|version|explicit|clean|prod\.?|feat\.?|ft\.?)[^\)\]]*[\)\]]',
+    caseSensitive: false,
+  );
+  static final RegExp _trailingTagRegex = RegExp(
+    r'\s*[-–|]\s*(?:official\s+(?:music\s+)?video|official\s+audio|lyric\s+video|lyrics|audio|remastered).*$',
+    caseSensitive: false,
+  );
+  static final RegExp _derivativeRegex = RegExp(
+    r'\b(?:slowed|reverb|sped\s*up|nightcore|8d\s*audio|karaoke|instrumental|cover|chipmunk|bass\s*boosted|lo-?fi\s*flip|live\s+(?:at|from|session))\b',
+    caseSensitive: false,
+  );
+
   static const Set<String> _ignoredArtists = {
     '',
     'unknown',
@@ -22,15 +36,28 @@ class RecommenderService {
     'various artists',
   };
 
+  /// Lowercase artist key -> decayed affinity score.
   final Map<String, double> _artistAffinityCache = {};
+
+  /// Lowercase artist key -> preferred display name.
+  final Map<String, String> _artistDisplayNames = {};
+
+  /// Lowercase artist -> { lowercase neighbor -> edge weight }.
   Map<String, Map<String, double>> _affinityGraph = {};
+
+  /// Time bucket -> { lowercase artist -> weight }.
   Map<String, Map<String, double>> _timeBucketAffinities = {};
+
   List<List<String>> _tasteClusters = [];
   Map<String, Map<String, dynamic>> _trackStatsCache = {};
   Set<String> _suppressedIds = {};
   Set<String> _mutedArtists = {};
+  Set<String> _favoriteIds = {};
   final Map<String, DateTime> _sessionCooldownArtists = {};
   bool _isInitialized = false;
+  int _tasteVersion = 0;
+
+  int get tasteVersion => _tasteVersion;
 
   Map<String, double> get artistAffinityCache =>
       Map.unmodifiable(_artistAffinityCache);
@@ -58,14 +85,47 @@ class RecommenderService {
     return out.isNotEmpty ? out : [base];
   }
 
+  /// Canonical key for deduplicating different uploads/versions of the same track.
+  static String normalizeTrackKey(String? title, String? artist) {
+    var t = (title ?? '').toLowerCase();
+    t = t.replaceAll(_bracketedTagRegex, '');
+    t = t.replaceAll(_trailingTagRegex, '');
+    t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final primaryArtist =
+        splitArtists(artist).firstOrNull?.toLowerCase() ?? '';
+    return '$t|$primaryArtist';
+  }
+
+  static bool isDerivativeVariant(String? title) {
+    if (title == null || title.isEmpty) return false;
+    return _derivativeRegex.hasMatch(title);
+  }
+
+  void _addArtistScore(String rawDisplay, double delta) {
+    final key = rawDisplay.toLowerCase();
+    if (key.isEmpty) return;
+    _artistDisplayNames.putIfAbsent(key, () => rawDisplay);
+    final updated = (_artistAffinityCache[key] ?? 0.0) + delta;
+    if (updated > 0) {
+      _artistAffinityCache[key] = updated;
+    } else {
+      _artistAffinityCache.remove(key);
+    }
+  }
+
+  void bumpTasteVersion() {
+    _tasteVersion++;
+  }
+
   /// Rebuild local artist affinities, engagement stats, and taste graph.
   Future<void> initializeAffinities() async {
     final db = DatabaseService.instance;
     _artistAffinityCache.clear();
+    _artistDisplayNames.clear();
 
     final now = DateTime.now().millisecondsSinceEpoch;
 
-    // 1. Load persisted cold-start onboarding picks (with gentle baseline boost)
+    // 1. Load persisted cold-start onboarding picks (with strong baseline boost)
     try {
       final onboardingRaw = await db.getCache('onboarding_artists');
       if (onboardingRaw != null && onboardingRaw.isNotEmpty) {
@@ -76,8 +136,7 @@ class RecommenderService {
                 ? (item['title'] ?? item['artist'])?.toString()
                 : item?.toString();
             for (final artist in splitArtists(name)) {
-              _artistAffinityCache[artist] =
-                  (_artistAffinityCache[artist] ?? 0.0) + 6.0;
+              _addArtistScore(artist, 7.0);
             }
           }
         }
@@ -96,35 +155,33 @@ class RecommenderService {
         final decay = math.exp(-daysOld / 21.0);
         final ratio = ((ev['completionRatio'] as num?)?.toDouble() ?? 1.0)
             .clamp(0.2, 1.5);
-        final delta = skipped ? (-0.6 * decay) : (decay * (0.5 + ratio));
+        final delta = skipped ? (-0.75 * decay) : (decay * (0.5 + ratio));
         final artistRaw = ev['artistNormalized']?.toString();
         for (final artist in splitArtists(artistRaw)) {
-          final updated = (_artistAffinityCache[artist] ?? 0.0) + delta;
-          if (updated > 0) {
-            _artistAffinityCache[artist] = updated;
-          }
+          _addArtistScore(artist, delta);
         }
       }
     } else {
       for (final track in history) {
         final tsStr = track['timestamp'];
-        final ts =
-            (tsStr != null) ? (int.tryParse(tsStr) ?? now) : now;
+        final ts = (tsStr != null) ? (int.tryParse(tsStr) ?? now) : now;
         final daysOld = math.max(0.0, (now - ts) / 86400000.0);
         final decay = math.exp(-daysOld / 21.0);
         for (final artist in splitArtists(track['artist'])) {
-          _artistAffinityCache[artist] =
-              (_artistAffinityCache[artist] ?? 0.0) + decay;
+          _addArtistScore(artist, decay);
         }
       }
     }
 
     // 3. Favorites & Playlists
     final favorites = await db.getFavorites();
+    _favoriteIds = favorites
+        .map((t) => t['videoId'] ?? '')
+        .where((id) => id.isNotEmpty)
+        .toSet();
     for (final track in favorites) {
       for (final artist in splitArtists(track['artist'])) {
-        _artistAffinityCache[artist] =
-            (_artistAffinityCache[artist] ?? 0.0) + 4.0;
+        _addArtistScore(artist, 4.5);
       }
     }
 
@@ -132,8 +189,7 @@ class RecommenderService {
     for (final pList in playlists.values) {
       for (final track in pList) {
         for (final artist in splitArtists(track['artist'])) {
-          _artistAffinityCache[artist] =
-              (_artistAffinityCache[artist] ?? 0.0) + 2.5;
+          _addArtistScore(artist, 2.5);
         }
       }
     }
@@ -173,11 +229,18 @@ class RecommenderService {
           final parsedGraph = <String, Map<String, double>>{};
           rawGraph.forEach((k, v) {
             if (v is Map) {
+              final kLower = k.toString().toLowerCase();
+              _artistDisplayNames.putIfAbsent(kLower, () => k.toString());
               final edges = <String, double>{};
               v.forEach((k2, v2) {
-                if (v2 is num) edges[k2.toString()] = v2.toDouble();
+                if (v2 is num) {
+                  final k2Lower = k2.toString().toLowerCase();
+                  _artistDisplayNames.putIfAbsent(
+                      k2Lower, () => k2.toString());
+                  edges[k2Lower] = v2.toDouble();
+                }
               });
-              parsedGraph[k.toString()] = edges;
+              parsedGraph[kLower] = edges;
             }
           });
           _affinityGraph = parsedGraph;
@@ -190,7 +253,11 @@ class RecommenderService {
             if (scores is Map) {
               final map = <String, double>{};
               scores.forEach((a, s) {
-                if (s is num) map[a.toString()] = s.toDouble();
+                if (s is num) {
+                  final aLower = a.toString().toLowerCase();
+                  _artistDisplayNames.putIfAbsent(aLower, () => a.toString());
+                  map[aLower] = s.toDouble();
+                }
               });
               parsedBuckets[bucket.toString()] = map;
             }
@@ -220,7 +287,7 @@ class RecommenderService {
       if (normList.isEmpty) continue;
       saved.add({'title': normList.first});
       for (final a in normList) {
-        _artistAffinityCache[a] = (_artistAffinityCache[a] ?? 0.0) + 8.0;
+        _addArtistScore(a, 8.0);
       }
     }
     if (saved.isNotEmpty) {
@@ -228,7 +295,29 @@ class RecommenderService {
         'onboarding_artists',
         jsonEncode(saved),
       );
+      _tasteVersion++;
     }
+  }
+
+  Future<void> onTrackFavorited(
+    Map<String, String> track,
+    bool isFavorited,
+  ) async {
+    final id = track['videoId'] ?? '';
+    if (id.isNotEmpty) {
+      if (isFavorited) {
+        _favoriteIds.add(id);
+        _suppressedIds.remove(id);
+        await DatabaseService.instance.setTrackFeedback(track, 'like');
+      } else {
+        _favoriteIds.remove(id);
+        await DatabaseService.instance.setTrackFeedback(track, 'clear');
+      }
+    }
+    for (final artist in splitArtists(track['artist'])) {
+      _addArtistScore(artist, isFavorited ? 4.5 : -2.5);
+    }
+    _tasteVersion++;
   }
 
   /// Called by AudioBloc when a track finishes, loops, or is skipped.
@@ -247,7 +336,8 @@ class RecommenderService {
       source: source,
     );
 
-    if (playedMs >= 5000 || (durationMs > 0 && playedMs / durationMs >= 0.20)) {
+    if (playedMs >= 5000 ||
+        (durationMs > 0 && playedMs / durationMs >= 0.20)) {
       await DatabaseService.instance.addPlayHistory(track);
     }
 
@@ -257,17 +347,16 @@ class RecommenderService {
     for (final artist in splitArtists(track['artist'])) {
       if (skippedEarly) {
         _sessionCooldownArtists[artist.toLowerCase()] = DateTime.now();
-        final next = (_artistAffinityCache[artist] ?? 0.0) - 0.6;
-        if (next > 0) {
-          _artistAffinityCache[artist] = next;
-        }
+        _addArtistScore(artist, -0.75);
       } else {
-        _artistAffinityCache[artist] =
-            (_artistAffinityCache[artist] ?? 0.0) + (0.5 + ratio.clamp(0.2, 1.5));
+        _addArtistScore(artist, 0.5 + ratio.clamp(0.2, 1.5));
       }
     }
 
     _trackStatsCache = await DatabaseService.instance.getTrackStatsMap();
+    if (!skippedEarly && playedMs >= 20000) {
+      _tasteVersion++;
+    }
     return skippedEarly;
   }
 
@@ -279,16 +368,170 @@ class RecommenderService {
     }
     for (final artist in splitArtists(track['artist'])) {
       _sessionCooldownArtists[artist.toLowerCase()] = DateTime.now();
+      _addArtistScore(artist, -2.0);
     }
+    _tasteVersion++;
+  }
+
+  Future<void> muteArtist(String rawArtist, {bool muted = true}) async {
+    final primary = splitArtists(rawArtist).firstOrNull ?? normalizeArtist(rawArtist);
+    if (primary.isEmpty) return;
+    await DatabaseService.instance.setArtistMuted(primary, muted);
+    final key = primary.toLowerCase();
+    if (muted) {
+      _mutedArtists.add(key);
+      _artistAffinityCache.remove(key);
+    } else {
+      _mutedArtists.remove(key);
+    }
+    _tasteVersion++;
+  }
+
+  bool isArtistMuted(String rawArtist) {
+    final primary = splitArtists(rawArtist).firstOrNull?.toLowerCase() ?? '';
+    return primary.isNotEmpty && _mutedArtists.contains(primary);
+  }
+
+  List<MapEntry<String, double>> getTopArtistAffinityEntries({int limit = 5}) {
+    final entries = _artistAffinityCache.entries
+        .where((e) => e.value > 0 && !_mutedArtists.contains(e.key))
+        .toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return entries
+        .take(limit)
+        .map((e) => MapEntry(_artistDisplayNames[e.key] ?? e.key, e.value))
+        .toList();
+  }
+
+  Future<void> resetAllTasteData() async {
+    await DatabaseService.instance.clearAllPlaybackData();
+    _artistAffinityCache.clear();
+    _artistDisplayNames.clear();
+    _affinityGraph = {};
+    _timeBucketAffinities = {};
+    _tasteClusters = [];
+    _trackStatsCache = {};
+    _sessionCooldownArtists.clear();
+    _tasteVersion++;
   }
 
   List<String> getTopArtistNames({int limit = 6}) {
     final entries = _artistAffinityCache.entries
-        .where((e) =>
-            e.value > 0 && !_mutedArtists.contains(e.key.toLowerCase()))
+        .where((e) => e.value > 0 && !_mutedArtists.contains(e.key))
         .toList()
       ..sort((a, b) => b.value.compareTo(a.value));
-    return entries.take(limit).map((e) => e.key).toList();
+    return entries
+        .take(limit)
+        .map((e) => _artistDisplayNames[e.key] ?? e.key)
+        .toList();
+  }
+
+  /// Picks up to [maxSeeds] artist-diverse seed videoIds balancing recent enjoyed
+  /// listens, top replayed tracks, favorites, and time-of-day preferences.
+  Future<List<String>> selectSmartSeeds({int maxSeeds = 4}) async {
+    if (!_isInitialized) await initializeAffinities();
+    final db = DatabaseService.instance;
+    final history = await db.getPlayHistory();
+    final favorites = await db.getFavorites();
+    final statsMap = _trackStatsCache.isNotEmpty
+        ? _trackStatsCache
+        : await db.getTrackStatsMap();
+
+    final List<String> seeds = [];
+    final Set<String> usedIds = {};
+    final Set<String> usedArtists = {};
+
+    bool tryAdd(Map<String, String> track, {bool allowEarlySkipped = false}) {
+      final id = track['videoId'] ?? '';
+      if (id.isEmpty ||
+          usedIds.contains(id) ||
+          _suppressedIds.contains(id)) {
+        return false;
+      }
+      final primaryArtist =
+          splitArtists(track['artist']).firstOrNull?.toLowerCase() ?? '';
+      if (primaryArtist.isNotEmpty && _mutedArtists.contains(primaryArtist)) {
+        return false;
+      }
+      if (!allowEarlySkipped) {
+        final st = statsMap[id];
+        if (st != null) {
+          final completes = (st['completeCount'] as int?) ?? 0;
+          final skips = (st['earlySkipCount'] as int?) ?? 0;
+          if (skips > completes) return false;
+        }
+      }
+      if (primaryArtist.isNotEmpty && usedArtists.contains(primaryArtist)) {
+        return false;
+      }
+      usedIds.add(id);
+      if (primaryArtist.isNotEmpty) usedArtists.add(primaryArtist);
+      seeds.add(id);
+      return true;
+    }
+
+    // 1. Most recent enjoyed track (not early-skipped)
+    for (final t in history.take(12)) {
+      if (tryAdd(t)) break;
+    }
+
+    // 2. Highest-affinity replayed track from track_stats
+    final rankedStats = statsMap.entries.toList()
+      ..sort((a, b) {
+        final sA = (a.value['affinityScore'] as num?)?.toDouble() ?? 0.0;
+        final sB = (b.value['affinityScore'] as num?)?.toDouble() ?? 0.0;
+        return sB.compareTo(sA);
+      });
+    for (final entry in rankedStats.take(15)) {
+      if (seeds.length >= maxSeeds) break;
+      try {
+        final track = Map<String, String>.from(
+          jsonDecode(entry.value['trackData'] as String) as Map,
+        );
+        if (tryAdd(track)) break;
+      } catch (_) {}
+    }
+
+    // 3. A favorite track (long-term taste anchor from a distinct artist)
+    if (favorites.isNotEmpty && seeds.length < maxSeeds) {
+      final favPool = List<Map<String, String>>.from(favorites);
+      // Slight daily rotation so Home Quick Picks stays fresh day-to-day
+      final daySeed = DateTime.now().day;
+      if (favPool.length > 1) {
+        final startOffset = daySeed % favPool.length;
+        for (int i = 0; i < favPool.length; i++) {
+          final t = favPool[(startOffset + i) % favPool.length];
+          if (tryAdd(t)) break;
+        }
+      } else {
+        tryAdd(favPool.first);
+      }
+    }
+
+    // 4. Time-of-day bucket match from history/favorites
+    if (seeds.length < maxSeeds) {
+      final bucket = DatabaseService.currentTimeBucket();
+      final bucketWeights = _timeBucketAffinities[bucket] ?? const {};
+      if (bucketWeights.isNotEmpty) {
+        for (final t in [...favorites, ...history]) {
+          final artists = splitArtists(t['artist']);
+          if (artists.any((a) => (bucketWeights[a.toLowerCase()] ?? 0) > 0)) {
+            if (tryAdd(t)) break;
+          }
+        }
+      }
+    }
+
+    // 5. Fill remaining slot from recent history if needed
+    if (seeds.isEmpty) {
+      for (final t in history) {
+        if (tryAdd(t, allowEarlySkipped: true)) {
+          if (seeds.length >= maxSeeds) break;
+        }
+      }
+    }
+
+    return seeds;
   }
 
   /// YouTube Music-style multi-stage hybrid recommendation pipeline.
@@ -308,12 +551,14 @@ class RecommenderService {
     _mutedArtists = await db.getMutedArtists();
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final cooldownMs = forHome ? (30 * 60 * 1000) : (2 * 60 * 60 * 1000);
+    final cooldownMs = forHome ? (45 * 60 * 1000) : (2 * 60 * 60 * 1000);
     final recentCooldownIds = <String>{};
+    final historyIds = <String>{};
     for (int i = 0; i < playHistory.length; i++) {
       final t = playHistory[i];
       final vId = t['videoId'];
       if (vId == null || vId.isEmpty) continue;
+      historyIds.add(vId);
       final ts = int.tryParse(t['timestamp'] ?? '') ?? 0;
       if (i < (forHome ? 4 : 10) || (ts > 0 && (nowMs - ts) < cooldownMs)) {
         recentCooldownIds.add(vId);
@@ -328,21 +573,29 @@ class RecommenderService {
 
     // Stage 1: Multi-source Candidate Generation (each seed keeps its own ranked list)
     final List<List<Map<String, String>>> sourceLists = [];
-    final cleanSeeds = seedIds.where((s) => s.isNotEmpty && s != 'default').toList();
+    final cleanSeeds =
+        seedIds.where((s) => s.isNotEmpty && s != 'default').toList();
 
     try {
       if (cleanSeeds.isEmpty) {
-        final fallbackFutures = <Future<Result<List<Map<String, String>>>>>[
-          PythonService.moodMix('Energize', limit: 20),
-          PythonService.search("top hits songs", filterType: "songs"),
-        ];
-        final topArtists = getTopArtistNames(limit: 2);
-        for (final a in topArtists) {
-          fallbackFutures.add(PythonService.search(a, filterType: "songs"));
+        final topArtists = getTopArtistNames(limit: 4);
+        final fallbackFutures = <Future<Result<List<Map<String, String>>>>>[];
+        if (topArtists.isNotEmpty) {
+          for (final a in topArtists.take(3)) {
+            fallbackFutures.add(PythonService.search(a, filterType: "songs"));
+          }
+          fallbackFutures.add(PythonService.moodMix('Energize', limit: 18));
+        } else {
+          fallbackFutures.addAll([
+            PythonService.moodMix('Energize', limit: 16),
+            PythonService.moodMix('Chill', limit: 16),
+            PythonService.search("top hits songs", filterType: "songs"),
+          ]);
         }
         final results = await Future.wait(fallbackFutures);
         for (final res in results) {
-          if (res is Success<List<Map<String, String>>> && res.data.isNotEmpty) {
+          if (res is Success<List<Map<String, String>>> &&
+              res.data.isNotEmpty) {
             sourceLists.add(res.data);
           }
         }
@@ -350,11 +603,21 @@ class RecommenderService {
         final futures = <Future<Result<List<Map<String, String>>>>>[
           ...cleanSeeds.take(3).map((id) => PythonService.similar(id)),
           if (includeRelatedGraph)
-            PythonService.relatedTracks(cleanSeeds.first, limit: 20),
+            PythonService.relatedTracks(cleanSeeds.first, limit: 24),
         ];
+
+        // On Home, also anchor with 1-2 top artists so favorite artists never get drowned out
+        if (forHome) {
+          final topArtists = getTopArtistNames(limit: 2);
+          for (final a in topArtists) {
+            futures.add(PythonService.search(a, filterType: "songs"));
+          }
+        }
+
         final results = await Future.wait(futures);
         for (final res in results) {
-          if (res is Success<List<Map<String, String>>> && res.data.isNotEmpty) {
+          if (res is Success<List<Map<String, String>>> &&
+              res.data.isNotEmpty) {
             sourceLists.add(res.data);
           }
         }
@@ -375,16 +638,39 @@ class RecommenderService {
       }
     }
 
-    // Stage 2: Candidate Fusion & Normalized Scoring
+    return rankAndFilterCandidates(
+      sourceLists: sourceLists,
+      excludeIds: {...hardExcluded, ...cleanSeeds},
+      recentCooldownIds: recentCooldownIds,
+      historyIds: historyIds,
+      currentArtist: currentArtist,
+      limit: limit,
+      forHome: forHome,
+    );
+  }
+
+  /// Shared Stage 2 + Stage 3 scorer, deduplicator, and artist-diversity re-ranker.
+  List<Map<String, String>> rankAndFilterCandidates({
+    required List<List<Map<String, String>>> sourceLists,
+    Set<String> excludeIds = const {},
+    Set<String> recentCooldownIds = const {},
+    Set<String> historyIds = const {},
+    String? currentArtist,
+    String? seedTitle,
+    int limit = 30,
+    bool forHome = false,
+  }) {
     final Map<String, Map<String, String>> candidateById = {};
     final Map<String, double> baseScores = {};
     final Map<String, int> appearances = {};
     final String bucket = DatabaseService.currentTimeBucket();
     final Map<String, double> bucketWeights =
         _timeBucketAffinities[bucket] ?? const {};
-    final List<String> currentArtistsNormalized = splitArtists(currentArtist);
+    final List<String> currentArtistsLower =
+        splitArtists(currentArtist).map((a) => a.toLowerCase()).toList();
     final DateTime sessionCutoff =
         DateTime.now().subtract(const Duration(minutes: 25));
+    final bool seedIsDerivative = isDerivativeVariant(seedTitle);
 
     for (int sIdx = 0; sIdx < sourceLists.length; sIdx++) {
       final list = sourceLists[sIdx];
@@ -394,8 +680,8 @@ class RecommenderService {
         final videoId = track['videoId'];
         if (videoId == null ||
             videoId.isEmpty ||
-            hardExcluded.contains(videoId) ||
-            cleanSeeds.contains(videoId)) {
+            excludeIds.contains(videoId) ||
+            _suppressedIds.contains(videoId)) {
           continue;
         }
         final trackArtists = splitArtists(track['artist']);
@@ -406,7 +692,6 @@ class RecommenderService {
 
         candidateById.putIfAbsent(videoId, () => track);
         appearances[videoId] = (appearances[videoId] ?? 0) + 1;
-        // Normalized rank contribution independent of flat concatenation position
         final rankScore = seedWeight * (70.0 / (rank + 3.0));
         baseScores[videoId] = (baseScores[videoId] ?? 0.0) + rankScore;
       }
@@ -419,7 +704,7 @@ class RecommenderService {
       double score = baseScores[videoId] ?? 0.0;
       final count = appearances[videoId] ?? 1;
       if (count > 1) {
-        score += 22.0 * (count - 1); // Multi-seed consensus
+        score += 20.0 * (count - 1); // Multi-seed consensus
       }
 
       final trackArtists = splitArtists(track['artist']);
@@ -430,28 +715,29 @@ class RecommenderService {
       bool recentlySkippedArtist = false;
 
       for (final artist in trackArtists) {
-        final rawAff = _artistAffinityCache[artist] ?? 0.0;
+        final artistKey = artist.toLowerCase();
+        final rawAff = _artistAffinityCache[artistKey] ?? 0.0;
         if (rawAff > 0) {
           isDiscoveryArtist = false;
-          final bonus = math.log(1.0 + rawAff) * 8.0;
+          final bonus = math.log(1.0 + rawAff) * 8.5;
           if (bonus > maxAffinityBonus) maxAffinityBonus = bonus;
         }
 
-        final tWeight = bucketWeights[artist] ?? 0.0;
+        final tWeight = bucketWeights[artistKey] ?? 0.0;
         if (tWeight > 0) {
-          final bonus = math.log(1.0 + tWeight) * 5.0;
+          final bonus = math.log(1.0 + tWeight) * 5.5;
           if (bonus > maxTimeBonus) maxTimeBonus = bonus;
         }
 
-        for (final currA in currentArtistsNormalized) {
-          final edge = _affinityGraph[currA]?[artist] ?? 0.0;
+        for (final currA in currentArtistsLower) {
+          final edge = _affinityGraph[currA]?[artistKey] ?? 0.0;
           if (edge > 0) {
-            final bonus = edge * 0.25;
+            final bonus = edge * 0.28;
             if (bonus > maxGraphBonus) maxGraphBonus = bonus;
           }
         }
 
-        final skipAt = _sessionCooldownArtists[artist.toLowerCase()];
+        final skipAt = _sessionCooldownArtists[artistKey];
         if (skipAt != null && skipAt.isAfter(sessionCutoff)) {
           recentlySkippedArtist = true;
         }
@@ -459,10 +745,19 @@ class RecommenderService {
 
       score += maxAffinityBonus + maxGraphBonus + maxTimeBonus;
       if (isDiscoveryArtist) {
-        score += 4.5; // Exploration nudge for fresh artists
+        score += 5.0; // Exploration nudge for fresh artists
+      }
+      if (forHome && !historyIds.contains(videoId)) {
+        score += 7.0; // Keep Home Quick Picks skewed toward fresh discovery
+      }
+      if (_favoriteIds.contains(videoId)) {
+        score += forHome ? 2.0 : 6.0;
       }
       if (recentlySkippedArtist) {
-        score -= 24.0;
+        score -= 26.0;
+      }
+      if (!seedIsDerivative && isDerivativeVariant(track['title'])) {
+        score -= 18.0; // Prefer official studio versions over slowed/live/cover spam
       }
 
       // Per-track implicit telemetry adjustment
@@ -475,7 +770,7 @@ class RecommenderService {
       }
 
       if (forHome && recentCooldownIds.contains(videoId)) {
-        score -= 40.0;
+        score -= 42.0;
       }
 
       finalScores[videoId] = score;
@@ -485,6 +780,17 @@ class RecommenderService {
       ..sort((a, b) => (finalScores[b['videoId']] ?? 0.0)
           .compareTo(finalScores[a['videoId']] ?? 0.0));
 
+    // Deduplicate identical songs uploaded under different videoIds
+    final Set<String> seenTrackKeys = {};
+    final List<Map<String, String>> deduped = [];
+    for (final track in sorted) {
+      final key = normalizeTrackKey(track['title'], track['artist']);
+      if (key != '|' && !seenTrackKeys.add(key)) {
+        continue;
+      }
+      deduped.add(track);
+    }
+
     // Stage 3: MMR-style Artist Diversity Re-Ranker
     final int maxPerArtist = forHome ? 2 : 3;
     final List<Map<String, String>> diversified = [];
@@ -492,9 +798,10 @@ class RecommenderService {
     final List<String> recentArtistsWindow = [];
     final List<Map<String, String>> deferred = [];
 
-    for (final track in sorted) {
-      final primaryArtist = splitArtists(track['artist']).firstOrNull?.toLowerCase() ??
-          (track['artist'] ?? '').toLowerCase();
+    for (final track in deduped) {
+      final primaryArtist =
+          splitArtists(track['artist']).firstOrNull?.toLowerCase() ??
+              (track['artist'] ?? '').toLowerCase();
       final totalForArtist = artistCounts[primaryArtist] ?? 0;
       final inRecentWindow = recentArtistsWindow.contains(primaryArtist);
 
@@ -517,14 +824,25 @@ class RecommenderService {
 
     for (final track in deferred) {
       if (diversified.length >= limit) break;
+      final primaryArtist =
+          splitArtists(track['artist']).firstOrNull?.toLowerCase() ?? '';
+      if (primaryArtist.isNotEmpty &&
+          (artistCounts[primaryArtist] ?? 0) >= maxPerArtist + 1) {
+        continue;
+      }
       diversified.add(track);
+      if (primaryArtist.isNotEmpty) {
+        artistCounts[primaryArtist] = (artistCounts[primaryArtist] ?? 0) + 1;
+      }
     }
 
     return diversified.take(limit).toList();
   }
 
-  /// Proven favorites + high-completion tracks cooled down since last listen.
-  Future<List<Map<String, String>>> getListenAgainTracks({int limit = 16}) async {
+  /// Proven favorites + high-completion tracks cooled down since last listen, diversified.
+  Future<List<Map<String, String>>> getListenAgainTracks({
+    int limit = 16,
+  }) async {
     if (!_isInitialized) await initializeAffinities();
     final db = DatabaseService.instance;
     final favorites = await db.getFavorites();
@@ -538,6 +856,7 @@ class RecommenderService {
     for (final fav in favorites) {
       final id = fav['videoId'];
       if (id == null || id.isEmpty || _suppressedIds.contains(id)) continue;
+      if (isArtistMuted(fav['artist'] ?? '')) continue;
       pool[id] = fav;
       scores[id] = (scores[id] ?? 0.0) + 12.0;
     }
@@ -550,19 +869,29 @@ class RecommenderService {
       if (completes == 0 && plays < 2) return;
       if (skips > completes + 1) return;
       try {
-        final track = Map<String, String>.from(jsonDecode(row['trackData'] as String));
+        final track =
+            Map<String, String>.from(jsonDecode(row['trackData'] as String));
+        if (isArtistMuted(track['artist'] ?? '')) return;
         pool.putIfAbsent(id, () => track);
         final lastAt = (row['lastPlayedAt'] as int?) ?? 0;
         final hoursSince = (nowMs - lastAt) / 3600000.0;
-        final cooldownBoost = hoursSince > 24 ? 6.0 : (hoursSince < 2 ? -10.0 : 1.0);
-        scores[id] = (scores[id] ?? 0.0) + (completes * 4.0) + plays + cooldownBoost - (skips * 5.0);
+        final cooldownBoost =
+            hoursSince > 24 ? 6.0 : (hoursSince < 2 ? -10.0 : 1.0);
+        scores[id] = (scores[id] ?? 0.0) +
+            (completes * 4.0) +
+            plays +
+            cooldownBoost -
+            (skips * 5.0);
       } catch (_) {}
     });
 
     if (pool.isEmpty) {
       for (final track in history.take(limit)) {
         final id = track['videoId'];
-        if (id != null && id.isNotEmpty && !_suppressedIds.contains(id)) {
+        if (id != null &&
+            id.isNotEmpty &&
+            !_suppressedIds.contains(id) &&
+            !isArtistMuted(track['artist'] ?? '')) {
           pool[id] = track;
           scores[id] = 1.0;
         }
@@ -570,47 +899,230 @@ class RecommenderService {
     }
 
     final ranked = pool.values.toList()
-      ..sort((a, b) => (scores[b['videoId']] ?? 0.0).compareTo(scores[a['videoId']] ?? 0.0));
-    return ranked.take(limit).toList();
+      ..sort((a, b) =>
+          (scores[b['videoId']] ?? 0.0).compareTo(scores[a['videoId']] ?? 0.0));
+
+    // Diversify so Listen Again isn't flooded by a single artist
+    final out = <Map<String, String>>[];
+    final artistCounts = <String, int>{};
+    final deferred = <Map<String, String>>[];
+    final seenKeys = <String>{};
+
+    for (final track in ranked) {
+      final key = normalizeTrackKey(track['title'], track['artist']);
+      if (key != '|' && !seenKeys.add(key)) continue;
+      final primary =
+          splitArtists(track['artist']).firstOrNull?.toLowerCase() ?? '';
+      final count = artistCounts[primary] ?? 0;
+      if (primary.isNotEmpty && count >= 2) {
+        deferred.add(track);
+        continue;
+      }
+      out.add(track);
+      if (primary.isNotEmpty) artistCounts[primary] = count + 1;
+      if (out.length >= limit) break;
+    }
+    for (final track in deferred) {
+      if (out.length >= limit) break;
+      out.add(track);
+    }
+    return out;
   }
 
-  /// Builds themed "Mixed for You" playlists from Python taste clusters.
-  Future<List<Map<String, dynamic>>> getDailyMixShelves({
-    int maxMixes = 2,
+  /// Favorites & loved tracks that haven't been played recently (YouTube Music "Forgotten favorites").
+  Future<List<Map<String, String>>> getForgottenFavoritesTracks({
+    Set<String>? excludeIds,
+    int limit = 12,
   }) async {
     if (!_isInitialized) await initializeAffinities();
-    if (_tasteClusters.isEmpty) return [];
+    final db = DatabaseService.instance;
+    final favorites = await db.getFavorites();
+    final statsMap = _trackStatsCache.isNotEmpty
+        ? _trackStatsCache
+        : await db.getTrackStatsMap();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+
+    final Map<String, Map<String, String>> candidates = {};
+    final Map<String, double> scores = {};
+
+    for (final fav in favorites) {
+      final id = fav['videoId'] ?? '';
+      if (id.isEmpty ||
+          _suppressedIds.contains(id) ||
+          (excludeIds?.contains(id) ?? false) ||
+          isArtistMuted(fav['artist'] ?? '')) {
+        continue;
+      }
+      final st = statsMap[id];
+      final lastAt = (st?['lastPlayedAt'] as int?) ?? 0;
+      if (lastAt == 0 || (nowMs - lastAt) > threeDaysMs) {
+        candidates[id] = fav;
+        final daysSince = lastAt == 0 ? 14.0 : (nowMs - lastAt) / 86400000.0;
+        scores[id] = 10.0 + math.min(20.0, daysSince);
+      }
+    }
+
+    statsMap.forEach((id, row) {
+      if (_suppressedIds.contains(id) ||
+          (excludeIds?.contains(id) ?? false)) {
+        return;
+      }
+      final completes = (row['completeCount'] as int?) ?? 0;
+      final lastAt = (row['lastPlayedAt'] as int?) ?? 0;
+      if (completes < 1 || lastAt <= 0 || (nowMs - lastAt) <= threeDaysMs) {
+        return;
+      }
+      try {
+        final track =
+            Map<String, String>.from(jsonDecode(row['trackData'] as String));
+        if (isArtistMuted(track['artist'] ?? '')) return;
+        candidates.putIfAbsent(id, () => track);
+        final daysSince = (nowMs - lastAt) / 86400000.0;
+        scores[id] =
+            (scores[id] ?? 0.0) + (completes * 3.0) + math.min(20.0, daysSince);
+      } catch (_) {}
+    });
+
+    if (candidates.length < 4) return [];
+
+    final sorted = candidates.values.toList()
+      ..sort((a, b) =>
+          (scores[b['videoId']] ?? 0.0).compareTo(scores[a['videoId']] ?? 0.0));
+    return sorted.take(limit).toList();
+  }
+
+  /// Builds a YouTube Music-style "Similar to [track]" / "Inspired by [artist]" shelf.
+  Future<Map<String, dynamic>?> getInspiredByShelf({
+    Set<String>? excludeIds,
+    int limit = 12,
+  }) async {
+    if (!_isInitialized) await initializeAffinities();
+    final db = DatabaseService.instance;
+    final history = await db.getPlayHistory();
+    final favorites = await db.getFavorites();
+
+    Map<String, String>? anchor;
+    for (final t in [...history.take(8), ...favorites.take(5)]) {
+      final id = t['videoId'] ?? '';
+      if (id.isEmpty || _suppressedIds.contains(id)) continue;
+      final st = _trackStatsCache[id];
+      final skips = (st?['earlySkipCount'] as int?) ?? 0;
+      final completes = (st?['completeCount'] as int?) ?? 0;
+      if (skips > completes) continue;
+      if (isArtistMuted(t['artist'] ?? '')) continue;
+      anchor = t;
+      break;
+    }
+
+    if (anchor == null) return null;
+    final anchorId = anchor['videoId']!;
+    final anchorTitle = anchor['title'] ?? '';
+    final anchorArtist =
+        splitArtists(anchor['artist']).firstOrNull ?? anchor['artist'] ?? '';
+
+    final recs = await getRecommendations(
+      [anchorId],
+      currentArtist: anchor['artist'],
+      excludeIds: excludeIds,
+      limit: limit,
+      includeRelatedGraph: true,
+      forHome: true,
+    );
+    if (recs.length < 4) return null;
+
+    return {
+      'title': anchorArtist.isNotEmpty
+          ? 'Inspired by $anchorArtist'
+          : 'Inspired by your listens',
+      'subtitle': anchorTitle.isNotEmpty
+          ? 'SIMILAR TO ${anchorTitle.toUpperCase()}'
+          : 'BASED ON YOUR RECENT PLAYS',
+      'tracks': recs,
+    };
+  }
+
+  /// Builds themed "My Mix" playlists from Python taste clusters or top artists.
+  Future<List<Map<String, dynamic>>> getDailyMixShelves({
+    Set<String>? excludeIds,
+    int maxMixes = 3,
+  }) async {
+    if (!_isInitialized) await initializeAffinities();
 
     final db = DatabaseService.instance;
     final history = await db.getPlayHistory();
     final favorites = await db.getFavorites();
     final combinedLocal = <Map<String, String>>[...favorites, ...history];
-    final shelves = <Map<String, dynamic>>[];
 
-    for (int i = 0; i < math.min(maxMixes, _tasteClusters.length); i++) {
-      final cluster = _tasteClusters[i];
+    // Fall back to top-artist singletons if Python clusters aren't ready yet
+    final List<List<String>> clusterSource = _tasteClusters.isNotEmpty
+        ? _tasteClusters
+        : getTopArtistNames(limit: maxMixes).map((a) => [a]).toList();
+
+    if (clusterSource.isEmpty) return [];
+
+    final shelves = <Map<String, dynamic>>[];
+    final Set<String> usedAcrossMixes = {...?excludeIds};
+
+    for (int i = 0; i < math.min(maxMixes, clusterSource.length); i++) {
+      final cluster = clusterSource[i];
       if (cluster.isEmpty) continue;
       final clusterLower = cluster.map((a) => a.toLowerCase()).toSet();
 
-      final seedTrack = combinedLocal.firstWhere(
-        (t) => splitArtists(t['artist']).any((a) => clusterLower.contains(a.toLowerCase())),
-        orElse: () => <String, String>{},
-      );
-      final seedId = seedTrack['videoId'];
-      if (seedId == null || seedId.isEmpty) continue;
+      final matchingLocal = combinedLocal
+          .where((t) => splitArtists(t['artist'])
+              .any((a) => clusterLower.contains(a.toLowerCase())))
+          .toList();
 
-      final recs = await getRecommendations(
-        [seedId],
-        currentArtist: cluster.first,
-        limit: 12,
-        includeRelatedGraph: false,
-        forHome: true,
-      );
+      final seedIds = <String>[];
+      final seenSeedArtists = <String>{};
+      for (final t in matchingLocal) {
+        final id = t['videoId'] ?? '';
+        final primary =
+            splitArtists(t['artist']).firstOrNull?.toLowerCase() ?? '';
+        if (id.isNotEmpty &&
+            !_suppressedIds.contains(id) &&
+            seenSeedArtists.add(primary)) {
+          seedIds.add(id);
+          if (seedIds.length >= 2) break;
+        }
+      }
+
+      List<Map<String, String>> recs = [];
+      if (seedIds.isNotEmpty) {
+        recs = await getRecommendations(
+          seedIds,
+          currentArtist: cluster.first,
+          excludeIds: usedAcrossMixes,
+          limit: 12,
+          includeRelatedGraph: true,
+          forHome: true,
+        );
+      } else {
+        final searchRes =
+            await PythonService.search(cluster.first, filterType: 'songs');
+        if (searchRes is Success<List<Map<String, String>>>) {
+          recs = rankAndFilterCandidates(
+            sourceLists: [searchRes.data],
+            excludeIds: usedAcrossMixes,
+            currentArtist: cluster.first,
+            limit: 12,
+            forHome: true,
+          );
+        }
+      }
+
       if (recs.length < 4) continue;
+      for (final t in recs) {
+        final id = t['videoId'] ?? '';
+        if (id.isNotEmpty) usedAcrossMixes.add(id);
+      }
 
-      final label = cluster.take(2).join(' & ');
+      final subtitleArtists = cluster.take(3).join(', ');
       shelves.add({
-        'title': 'Mix ${i + 1}: $label',
+        'title': 'My Mix ${i + 1}',
+        'subtitle': subtitleArtists,
+        'type': 'mix',
         'tracks': recs,
       });
     }

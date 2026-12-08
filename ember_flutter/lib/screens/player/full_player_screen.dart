@@ -30,20 +30,80 @@ class FullPlayerScreen extends StatefulWidget {
 }
 
 class _FullPlayerScreenState extends State<FullPlayerScreen> {
-  final PageController _pageController = PageController(initialPage: 0);
-
   Future<Result<String>>? _lyricsFuture;
   String? _lastLyricsVideoId;
+  String? _cachedLyricsRaw;
+  List<Map<String, dynamic>> _cachedParsedLines = const [];
+  bool _cachedHasTimestamps = false;
   final DraggableScrollableController _sheetController = DraggableScrollableController();
   final Map<int, GlobalKey> _lyricKeys = {};
   int _lastActiveIndex = -1;
   double? _dragSeekMs;
 
+  static final RegExp _tagRegex = RegExp(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]');
+  static final RegExp _metaRegex = RegExp(r'^\[(ti|ar|al|by|length|re|ve|offset):(.*)\]$', caseSensitive: false);
+  static final RegExp _inlineWordTagRegex = RegExp(r'<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>');
+
   @override
   void dispose() {
     _sheetController.dispose();
-    _pageController.dispose();
     super.dispose();
+  }
+
+  void _ensureLyricsParsed(String raw) {
+    if (_cachedLyricsRaw == raw) return;
+    _cachedLyricsRaw = raw;
+    final rawLines = raw.split(RegExp(r'\r?\n'));
+    final List<Map<String, dynamic>> timedLines = [];
+    final List<Map<String, dynamic>> plainLines = [];
+    int offsetMs = 0;
+
+    for (final rawLine in rawLines) {
+      final trimmed = rawLine.trim();
+      if (trimmed.isEmpty) continue;
+
+      final metaMatch = _metaRegex.firstMatch(trimmed);
+      if (metaMatch != null) {
+        if (metaMatch.group(1)!.toLowerCase() == 'offset') {
+          offsetMs = int.tryParse(metaMatch.group(2)!.trim()) ?? 0;
+        }
+        continue;
+      }
+
+      final matches = _tagRegex.allMatches(trimmed).toList();
+      if (matches.isNotEmpty) {
+        final text = trimmed
+            .replaceAll(_tagRegex, '')
+            .replaceAll(_inlineWordTagRegex, '')
+            .trim();
+        for (final match in matches) {
+          final min = int.parse(match.group(1)!);
+          final sec = int.parse(match.group(2)!);
+          final frac = match.group(3);
+          int ms = 0;
+          if (frac != null) {
+            ms = frac.length == 1
+                ? int.parse(frac) * 100
+                : (frac.length == 2 ? int.parse(frac) * 10 : int.parse(frac));
+          }
+          final totalMs = (min * 60 + sec) * 1000 + ms - offsetMs;
+          timedLines.add({
+            'time': Duration(milliseconds: totalMs < 0 ? 0 : totalMs),
+            'text': text,
+          });
+        }
+      } else {
+        plainLines.add({'time': null, 'text': trimmed});
+      }
+    }
+
+    _cachedHasTimestamps = timedLines.isNotEmpty;
+    if (_cachedHasTimestamps) {
+      timedLines.sort(
+        (a, b) => (a['time'] as Duration).compareTo(b['time'] as Duration),
+      );
+    }
+    _cachedParsedLines = _cachedHasTimestamps ? timedLines : plainLines;
   }
 
   Widget _buildAlbumArtSlide(Map<String, String> track, double artSize) {
@@ -64,6 +124,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
           borderRadius: BorderRadius.circular(20),
           child: CachedNetworkImage(
             imageUrl: track['artworkUrl'] ?? '',
+            memCacheWidth: 720,
             fit: BoxFit.cover,
             errorWidget: (context, error, stack) => Container(
               color: YTColors.surface,
@@ -214,7 +275,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
                 return Column(
                   children: [
                     SliderTheme(
-                      data: YTTheme.darkTheme.sliderTheme.copyWith(
+                      data: Theme.of(context).sliderTheme.copyWith(
                         trackHeight: 3,
                         thumbShape: const RoundSliderThumbShape(
                           enabledThumbRadius: 6,
@@ -508,6 +569,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
             if (track != null && _lastLyricsVideoId != videoId) {
               _lastLyricsVideoId = videoId;
               _lastActiveIndex = -1;
+              _cachedLyricsRaw = null;
+              _cachedParsedLines = const [];
+              _cachedHasTimestamps = false;
               _lyricKeys.clear();
               _lyricsFuture = PythonService.lyrics(
                 videoId ?? '',
@@ -520,6 +584,14 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
             if (track == null) {
               return Scaffold(
                 backgroundColor: YTColors.background,
+                appBar: AppBar(
+                  backgroundColor: Colors.transparent,
+                  elevation: 0,
+                  leading: IconButton(
+                    icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white, size: 32),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ),
                 body: Center(
                   child: Text(
                     "No track playing",
@@ -537,16 +609,22 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
               backgroundColor: Colors.transparent,
               body: Stack(children: [
                 Positioned.fill(
-                  child: CachedNetworkImage(
-                    imageUrl: track['artworkUrl'] ?? '',
-                    fit: BoxFit.cover,
-                    errorWidget: (context, error, stackTrace) => const SizedBox(),
-                  ),
-                ),
-                Positioned.fill(
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 80, sigmaY: 80),
-                    child: Container(color: Colors.black.withValues(alpha: 0.55)),
+                  child: RepaintBoundary(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        CachedNetworkImage(
+                          imageUrl: track['artworkUrl'] ?? '',
+                          memCacheWidth: 120,
+                          fit: BoxFit.cover,
+                          errorWidget: (context, error, stackTrace) => const SizedBox(),
+                        ),
+                        BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                          child: Container(color: Colors.black.withValues(alpha: 0.58)),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 Positioned.fill(
@@ -817,60 +895,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
 
               final result = snapshot.data;
               if (result is Success<String>) {
-                final tagRegex = RegExp(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]');
-                final metaRegex = RegExp(r'^\[(ti|ar|al|by|length|re|ve|offset):(.*)\]$', caseSensitive: false);
-                final inlineWordTagRegex = RegExp(r'<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>');
-                final rawLines = result.data.split(RegExp(r'\r?\n'));
-                final List<Map<String, dynamic>> timedLines = [];
-                final List<Map<String, dynamic>> plainLines = [];
-                int offsetMs = 0;
-
-                for (final rawLine in rawLines) {
-                  final trimmed = rawLine.trim();
-                  if (trimmed.isEmpty) continue;
-
-                  final metaMatch = metaRegex.firstMatch(trimmed);
-                  if (metaMatch != null) {
-                    if (metaMatch.group(1)!.toLowerCase() == 'offset') {
-                      offsetMs = int.tryParse(metaMatch.group(2)!.trim()) ?? 0;
-                    }
-                    continue;
-                  }
-
-                  final matches = tagRegex.allMatches(trimmed).toList();
-                  if (matches.isNotEmpty) {
-                    final text = trimmed
-                        .replaceAll(tagRegex, '')
-                        .replaceAll(inlineWordTagRegex, '')
-                        .trim();
-                    for (final match in matches) {
-                      final min = int.parse(match.group(1)!);
-                      final sec = int.parse(match.group(2)!);
-                      final frac = match.group(3);
-                      int ms = 0;
-                      if (frac != null) {
-                        ms = frac.length == 1
-                            ? int.parse(frac) * 100
-                            : (frac.length == 2 ? int.parse(frac) * 10 : int.parse(frac));
-                      }
-                      final totalMs = (min * 60 + sec) * 1000 + ms - offsetMs;
-                      timedLines.add({
-                        'time': Duration(milliseconds: totalMs < 0 ? 0 : totalMs),
-                        'text': text,
-                      });
-                    }
-                  } else {
-                    plainLines.add({'time': null, 'text': trimmed});
-                  }
-                }
-
-                final bool hasTimestamps = timedLines.isNotEmpty;
-                if (hasTimestamps) {
-                  timedLines.sort(
-                    (a, b) => (a['time'] as Duration).compareTo(b['time'] as Duration),
-                  );
-                }
-                final parsedLines = hasTimestamps ? timedLines : plainLines;
+                _ensureLyricsParsed(result.data);
+                final bool hasTimestamps = _cachedHasTimestamps;
+                final parsedLines = _cachedParsedLines;
 
                 return StreamBuilder<Duration>(
                   stream: audioBloc.player.positionStream,

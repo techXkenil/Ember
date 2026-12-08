@@ -99,10 +99,18 @@ def build_cooccurrence_matrix(
     current_session: List[str] = []
     last_ts = 0
 
+    canonical_names: Dict[str, str] = {}
+
+    def _canon(name: str) -> str:
+        key = name.lower()
+        if key not in canonical_names:
+            canonical_names[key] = name
+        return canonical_names[key]
+
     for track in sorted_history:
         if bool(track.get("skippedEarly")) or str(track.get("skippedEarly", "")).lower() in {"1", "true"}:
             continue
-        artists = split_artists(track.get("artistNormalized") or track.get("artist"))
+        artists = [_canon(a) for a in split_artists(track.get("artistNormalized") or track.get("artist"))]
         if not artists:
             continue
         ts = _get_ts_ms(track)
@@ -168,9 +176,16 @@ def build_taste_profile(events: List[Dict[str, Any]], session_threshold_ms: int 
 
     artist_affinities: Dict[str, float] = defaultdict(float)
     time_buckets: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    canonical_names: Dict[str, str] = {a.lower(): a for a in artist_graph}
+
+    def _canon(name: str) -> str:
+        key = name.lower()
+        if key not in canonical_names:
+            canonical_names[key] = name
+        return canonical_names[key]
 
     for ev in sorted_events:
-        artists = split_artists(ev.get("artistNormalized") or ev.get("artist"))
+        artists = [_canon(a) for a in split_artists(ev.get("artistNormalized") or ev.get("artist"))]
         if not artists:
             continue
         ts = _get_ts_ms(ev)

@@ -3,24 +3,30 @@ import 'package:flutter/foundation.dart';
 import 'package:ember_flutter/services/database_service.dart';
 import 'package:ember_flutter/services/recommender_service.dart';
 import 'package:ember_flutter/services/python_service.dart';
+import 'package:ember_flutter/utils/result.dart';
 
 class AiRecommendationResponse {
   final List<Map<String, String>> songs;
+  final List<Map<String, String>> discoverySongs;
   final String reason;
 
-  AiRecommendationResponse({required this.songs, required this.reason});
+  AiRecommendationResponse({
+    required this.songs,
+    this.discoverySongs = const [],
+    required this.reason,
+  });
 }
 
 class AiRecommendationService {
   static final Map<String, Future<AiRecommendationResponse>> _activeRequests = {};
+  static const int _moodCacheTtlMs = 4 * 60 * 60 * 1000; // 4 hours
 
-  /// Gets a Mix, falling back to local SQLite if it fails
+  /// Gets a personalized Mood Mix, falling back to local taste if offline.
   static Future<AiRecommendationResponse> getAiMix(
     String mood, {
     bool forceRefresh = false,
   }) async {
     final requestKey = '${mood}_$forceRefresh';
-    // 1. Debounce and Lock (Prevent users from spamming the button)
     if (_activeRequests.containsKey(requestKey)) {
       return _activeRequests[requestKey]!;
     }
@@ -35,100 +41,151 @@ class AiRecommendationService {
     }
   }
 
+  static String _moodSearchHint(String mood) {
+    switch (mood.toLowerCase()) {
+      case 'energize':
+        return 'upbeat hits';
+      case 'workout':
+        return 'workout high energy';
+      case 'relax':
+        return 'chill acoustic lofi';
+      case 'commute':
+        return 'feel good drive';
+      case 'focus':
+        return 'focus chill instrumental';
+      case 'party':
+        return 'dance party remix';
+      default:
+        return '$mood music';
+    }
+  }
+
   static Future<AiRecommendationResponse> _getAiMixInternal(
     String mood, {
     bool forceRefresh = false,
   }) async {
     try {
       final db = DatabaseService.instance;
-      
-      // 2. Cache Layer (bypassed on explicit forceRefresh)
-      final cacheKey = 'local_mix_$mood';
+      final recommender = RecommenderService.instance;
+
+      // 1. Cache Layer (4h TTL, bypassed on forceRefresh)
+      final cacheKey = 'local_mix_v2_$mood';
       if (!forceRefresh) {
         final cachedString = await db.getCache(cacheKey);
         if (cachedString != null) {
           try {
-             final decoded = jsonDecode(cachedString);
-             final timestamp = decoded['timestamp'] ?? 0;
-             // 12 hour cache expiration (12 * 60 * 60 * 1000 = 43200000 ms)
-             if (DateTime.now().millisecondsSinceEpoch - timestamp < 43200000) {
-               final List<Map<String, String>> cachedSongs = (decoded['songs'] as List).map((e) => Map<String, String>.from(e)).toList();
-               return AiRecommendationResponse(songs: cachedSongs, reason: decoded['reason']);
-             }
+            final decoded = jsonDecode(cachedString);
+            final timestamp = (decoded['timestamp'] as num?)?.toInt() ?? 0;
+            if (DateTime.now().millisecondsSinceEpoch - timestamp <
+                _moodCacheTtlMs) {
+              final cachedSongs = (decoded['songs'] as List)
+                  .map((e) => Map<String, String>.from(e as Map))
+                  .toList();
+              final cachedDiscovery = (decoded['discovery'] as List? ?? [])
+                  .map((e) => Map<String, String>.from(e as Map))
+                  .toList();
+              return AiRecommendationResponse(
+                songs: cachedSongs,
+                discoverySongs: cachedDiscovery,
+                reason: decoded['reason']?.toString() ??
+                    'Tailored for your $mood vibe',
+              );
+            }
           } catch (_) {}
         }
       }
 
-      final List<Map<String, String>> resolvedSongs = [];
-      final seenIds = <String>{};
+      await recommender.initializeAffinities();
+      final topArtists = recommender.getTopArtistNames(limit: 3);
+      final hint = _moodSearchHint(mood);
 
-      // Prefer real YouTube Music curated mood playlists, fallback to search
-      final moodRes = await PythonService.moodMix(mood, limit: 20);
-      if (moodRes.isSuccess && moodRes.data != null && moodRes.data!.isNotEmpty) {
-        for (final item in moodRes.data!) {
-          final vId = item['videoId'] ?? '';
-          if (vId.isNotEmpty && seenIds.add(vId)) {
-            resolvedSongs.add(item);
-          }
-        }
-      } else {
-        final songSearchRes = await PythonService.search("$mood music", filterType: "songs");
-        if (songSearchRes.isSuccess && songSearchRes.data != null) {
-          for (final item in (songSearchRes.data as List).take(12)) {
-            final mapped = Map<String, String>.from(
-              (item as Map).map((key, value) => MapEntry(key.toString(), value?.toString() ?? '')),
-            );
-            final vId = mapped['videoId'] ?? '';
-            if (vId.isNotEmpty && seenIds.add(vId)) {
-              resolvedSongs.add(mapped);
-            }
-          }
+      // 2. Parallel Candidate Generation: curated YTMusic mood playlists + taste-anchored queries
+      final futures = <Future<Result<List<Map<String, String>>>>>[
+        PythonService.moodMix(mood, limit: 24),
+        PythonService.search('$mood $hint', filterType: 'songs'),
+        ...topArtists.take(2).map(
+              (artist) =>
+                  PythonService.search('$artist $hint', filterType: 'songs'),
+            ),
+      ];
+
+      final results = await Future.wait(futures);
+      final sourceLists = <List<Map<String, String>>>[];
+      for (final res in results) {
+        if (res is Success<List<Map<String, String>>> && res.data.isNotEmpty) {
+          sourceLists.add(res.data);
         }
       }
 
-      final playHistory = await db.getPlayHistory();
-      final recentIds = playHistory.take(3).map((e) => e['videoId'] ?? '').where((id) => id.isNotEmpty).toList();
-      final seedIds = recentIds.isNotEmpty ? recentIds : ['default'];
+      // 3. Also pull smart-seeded personalized tracks to weave familiar taste in
+      final smartSeeds = await recommender.selectSmartSeeds(maxSeeds: 3);
+      if (smartSeeds.isNotEmpty) {
+        final tasteRecs = await recommender.getRecommendations(
+          smartSeeds,
+          limit: 12,
+          forHome: true,
+        );
+        if (tasteRecs.isNotEmpty) {
+          sourceLists.add(tasteRecs);
+        }
+      }
 
-      final localRecs = await RecommenderService.instance.getRecommendations(
-        seedIds,
-        currentArtist: playHistory.isNotEmpty ? playHistory.first['artist'] : null,
-        limit: 12,
+      final rankedMain = recommender.rankAndFilterCandidates(
+        sourceLists: sourceLists,
+        limit: 20,
         forHome: true,
       );
-      for (final rec in localRecs.take(8)) {
-        final vId = rec['videoId'] ?? '';
-        if (vId.isNotEmpty && seenIds.add(vId)) {
-          resolvedSongs.add(rec);
-        }
-      }
 
-      if (resolvedSongs.isNotEmpty) {
-        final responseObj = AiRecommendationResponse(
-            songs: resolvedSongs.take(15).toList(), 
-            reason: "Curated locally based on your taste and $mood vibe!"
+      if (rankedMain.isNotEmpty) {
+        final primarySongs = rankedMain.take(12).toList();
+        final primaryIds =
+            primarySongs.map((e) => e['videoId'] ?? '').toSet();
+
+        // Separate discovery pool from curated mood playlists
+        final curatedDiscovery = recommender.rankAndFilterCandidates(
+          sourceLists: sourceLists.take(2).toList(),
+          excludeIds: primaryIds,
+          limit: 14,
+          forHome: true,
         );
-        // Save to Cache
-        await db.setCache(cacheKey, jsonEncode({
-          'timestamp': DateTime.now().millisecondsSinceEpoch,
-          'songs': responseObj.songs,
-          'reason': responseObj.reason
-        }));
+
+        final artistHighlight = topArtists.isNotEmpty
+            ? 'Featuring ${topArtists.take(2).join(' & ')} vibes for $mood'
+            : 'Curated $mood tracks picked for you';
+
+        final responseObj = AiRecommendationResponse(
+          songs: primarySongs,
+          discoverySongs: curatedDiscovery,
+          reason: artistHighlight,
+        );
+
+        await db.setCache(
+          cacheKey,
+          jsonEncode({
+            'timestamp': DateTime.now().millisecondsSinceEpoch,
+            'songs': responseObj.songs,
+            'discovery': responseObj.discoverySongs,
+            'reason': responseObj.reason,
+          }),
+        );
         return responseObj;
       }
     } catch (e) {
-      debugPrint("Local Recommendation Request Failed. $e");
+      debugPrint("Personalized mood mix failed: $e");
     }
 
-    // 3. Fallback to Local Recommendations
     return _getLocalFallback(mood);
   }
 
   static Future<AiRecommendationResponse> _getLocalFallback(String mood) async {
-    final localRecs = await RecommenderService.instance.getRecommendations(['default']);
+    final seeds = await RecommenderService.instance.selectSmartSeeds(maxSeeds: 3);
+    final localRecs = await RecommenderService.instance.getRecommendations(
+      seeds.isNotEmpty ? seeds : ['default'],
+      forHome: true,
+    );
     return AiRecommendationResponse(
-      songs: localRecs.take(5).toList(), 
-      reason: "Here are some local tracks picked from your favorites."
+      songs: localRecs.take(12).toList(),
+      reason: "Offline $mood picks from your library",
     );
   }
 }

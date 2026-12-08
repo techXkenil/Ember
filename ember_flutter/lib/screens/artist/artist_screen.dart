@@ -178,9 +178,37 @@ class _ArtistScreenState extends State<ArtistScreen> {
             backgroundColor: YTColors.background,
             appBar: AppBar(backgroundColor: Colors.transparent, elevation: 0),
             body: Center(
-              child: Text(
-                _error ?? "Failed to load artist.",
-                style: const TextStyle(color: Colors.white54),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.error_outline_rounded, size: 48, color: Colors.white24),
+                    const SizedBox(height: 12),
+                    Text(
+                      _error ?? "Failed to load artist.",
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white54),
+                    ),
+                    const SizedBox(height: 16),
+                    ElevatedButton.icon(
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: const Text('Retry'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: YTColors.surfaceLight,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                      ),
+                      onPressed: () {
+                        setState(() {
+                          _loading = true;
+                          _error = null;
+                        });
+                        _load();
+                      },
+                    ),
+                  ],
+                ),
               ),
             ),
           );

@@ -35,13 +35,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
   Future<void> _loadStats() async {
     final recommender = RecommenderService.instance;
     await recommender.initializeAffinities();
+    if (!mounted) return;
 
-    // Sort and get top 5
-    var entries = recommender.artistAffinityCache.entries.toList();
-    entries.sort((a, b) => b.value.compareTo(a.value));
-
+    final entries = recommender.getTopArtistAffinityEntries(limit: 5);
     setState(() {
-      _topArtists = Map.fromEntries(entries.take(5));
+      _topArtists = Map.fromEntries(entries);
       _isLoadingStats = false;
     });
   }
@@ -177,6 +175,14 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   final track = history[itemIdx];
                   final videoId = track['videoId'] ?? '';
                   return BlocBuilder<AudioBloc, AudioState>(
+                    buildWhen: (prev, curr) {
+                      final prevActive = prev.currentTrack?['videoId'] == videoId;
+                      final currActive = curr.currentTrack?['videoId'] == videoId;
+                      if (!prevActive && !currActive) return false;
+                      return prevActive != currActive ||
+                          prev.playerState?.playing != curr.playerState?.playing ||
+                          prev.isFetchingStream != curr.isFetchingStream;
+                    },
                     builder: (context, audioState) {
                       final isCurrent = videoId.isNotEmpty &&
                           audioState.currentTrack?['videoId'] == videoId;

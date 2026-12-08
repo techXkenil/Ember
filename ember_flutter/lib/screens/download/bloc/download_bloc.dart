@@ -26,6 +26,12 @@ class DownloadFailEvent extends DownloadEvent {
   DownloadFailEvent(this.videoId);
 }
 
+class DownloadProgressEvent extends DownloadEvent {
+  final String videoId;
+  final double progress;
+  DownloadProgressEvent(this.videoId, this.progress);
+}
+
 class DownloadLoadAllEvent extends DownloadEvent {}
 
 // States
@@ -58,13 +64,19 @@ class DownloadState {
 }
 
 class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
-  final _dio = Dio();
+  final _dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 20),
+      receiveTimeout: const Duration(seconds: 120),
+    ),
+  );
 
   DownloadBloc() : super(const DownloadState()) {
     on<DownloadLoadAllEvent>(_onLoadAll);
     on<DownloadStartEvent>(_onStart);
     on<DownloadRemoveEvent>(_onRemove);
     on<DownloadFailEvent>(_onFail);
+    on<DownloadProgressEvent>(_onProgress);
     add(DownloadLoadAllEvent());
   }
 
@@ -72,16 +84,23 @@ class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
     DownloadLoadAllEvent event,
     Emitter<DownloadState> emit,
   ) async {
-    final downloads = await DatabaseService.instance.getAllDownloads();
+    final rawDownloads = await DatabaseService.instance.getAllDownloads();
+    final validDownloads = <Map<String, dynamic>>[];
     final completedMap = <String, String>{};
-    for (var d in downloads) {
+    for (var d in rawDownloads) {
       final track = d['trackData'] as Map<String, String>;
       final vId = track['videoId'] ?? '';
-      if (vId.isNotEmpty) {
-        completedMap[vId] = d['filePath'] as String;
+      final filePath = d['filePath'] as String? ?? '';
+      if (vId.isNotEmpty && filePath.isNotEmpty && File(filePath).existsSync()) {
+        completedMap[vId] = filePath;
+        validDownloads.add(d);
+      } else if (vId.isNotEmpty) {
+        await DatabaseService.instance.removeDownload(vId);
       }
     }
-    emit(state.copyWith(completed: completedMap, downloadedTracks: downloads));
+    if (!isClosed) {
+      emit(state.copyWith(completed: completedMap, downloadedTracks: validDownloads));
+    }
   }
 
   Future<void> _onStart(
@@ -132,13 +151,22 @@ class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
         final safePrefix = rawTitle.isNotEmpty ? rawTitle : 'track';
         final filePath = '${dir.path}/${safePrefix}_$videoId.m4a';
 
+        double lastEmitted = 0.01;
+        DateTime lastEmitAt = DateTime.now();
         try {
           await _dio.download(
             url,
             filePath,
             onReceiveProgress: (rec, total) {
-              if (total != -1) {
-                // Avoid emitting many state changes here
+              if (total > 0 && !isClosed) {
+                final ratio = (rec / total).clamp(0.01, 0.99);
+                final now = DateTime.now();
+                if ((ratio - lastEmitted) >= 0.05 ||
+                    now.difference(lastEmitAt).inMilliseconds >= 300) {
+                  lastEmitted = ratio;
+                  lastEmitAt = now;
+                  add(DownloadProgressEvent(videoId, ratio));
+                }
               }
             },
           );
@@ -189,6 +217,16 @@ class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
   ) {
     final newProgress = Map<String, double>.from(state.progress);
     newProgress.remove(event.videoId);
+    emit(state.copyWith(progress: newProgress));
+  }
+
+  void _onProgress(
+    DownloadProgressEvent event,
+    Emitter<DownloadState> emit,
+  ) {
+    if (!state.progress.containsKey(event.videoId)) return;
+    final newProgress = Map<String, double>.from(state.progress);
+    newProgress[event.videoId] = event.progress;
     emit(state.copyWith(progress: newProgress));
   }
 

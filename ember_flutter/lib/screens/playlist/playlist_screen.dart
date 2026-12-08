@@ -102,22 +102,34 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                           fit: StackFit.expand,
                           children: [
                             if (firstArt.isNotEmpty)
-                              CachedNetworkImage(imageUrl: firstArt, fit: BoxFit.cover, errorWidget: (c, e, s) => const SizedBox()),
-                            if (firstArt.isEmpty) Container(color: YTColors.surfaceLight),
-                            // Cinematic Blur Overlay
-                            BackdropFilter(
-                              filter: ImageFilter.blur(sigmaX: 70, sigmaY: 70),
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [Colors.black12, YTColors.background],
-                                    stops: const [0.1, 1.0],
-                                  ),
+                              RepaintBoundary(
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    CachedNetworkImage(
+                                      imageUrl: firstArt,
+                                      memCacheWidth: 120,
+                                      fit: BoxFit.cover,
+                                      errorWidget: (c, e, s) => const SizedBox(),
+                                    ),
+                                    BackdropFilter(
+                                      filter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                                      child: Container(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                            colors: [Colors.black26, YTColors.background],
+                                            stops: const [0.1, 1.0],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                              ),
-                            ),
+                              )
+                            else
+                              Container(color: YTColors.surfaceLight),
                             // Premium Centered Artwork
                             if (firstArt.isNotEmpty)
                               Align(
@@ -228,7 +240,16 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                           return ReorderableDelayedDragStartListener(
                             key: ValueKey('${videoId}_$index'),
                             index: index,
+                            enabled: !isRemote && !isFavs,
                             child: BlocBuilder<AudioBloc, AudioState>(
+                              buildWhen: (prev, curr) {
+                                final prevActive = prev.currentTrack?['videoId'] == videoId;
+                                final currActive = curr.currentTrack?['videoId'] == videoId;
+                                if (!prevActive && !currActive) return false;
+                                return prevActive != currActive ||
+                                    prev.playerState?.playing != curr.playerState?.playing ||
+                                    prev.isFetchingStream != curr.isFetchingStream;
+                              },
                               builder: (context, audioState) {
                                 final isCurrent = videoId.isNotEmpty &&
                                     audioState.currentTrack?['videoId'] == videoId;

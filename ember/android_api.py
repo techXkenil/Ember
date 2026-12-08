@@ -9,16 +9,17 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any, Dict, List, Optional
 
 try:
     from .catalog import CatalogSource
     from .models import Song
-    from .stream import StreamResolver
+    from .stream import StreamCache, StreamResolver
 except ImportError:
     from catalog import CatalogSource
     from models import Song
-    from stream import StreamResolver
+    from stream import StreamCache, StreamResolver
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("android_api")
@@ -32,22 +33,24 @@ except ImportError:
         def analyze_history(h): return "{}"
         def _analyze_taste(h): return "{}"
 
-_catalog: Optional[CatalogSource] = None
-_stream_resolver: Optional[StreamResolver] = None
+_thread_local = threading.local()
+_shared_stream_cache = StreamCache()
 
 
 def _get_catalog() -> CatalogSource:
-    global _catalog
-    if _catalog is None:
-        _catalog = CatalogSource()
-    return _catalog
+    cat = getattr(_thread_local, "catalog", None)
+    if cat is None:
+        cat = CatalogSource()
+        _thread_local.catalog = cat
+    return cat
 
 
 def _get_stream_resolver() -> StreamResolver:
-    global _stream_resolver
-    if _stream_resolver is None:
-        _stream_resolver = StreamResolver()
-    return _stream_resolver
+    resolver = getattr(_thread_local, "stream_resolver", None)
+    if resolver is None:
+        resolver = StreamResolver(cache=_shared_stream_cache)
+        _thread_local.stream_resolver = resolver
+    return resolver
 
 
 def _song_to_dict(song: Song) -> Dict[str, str]:

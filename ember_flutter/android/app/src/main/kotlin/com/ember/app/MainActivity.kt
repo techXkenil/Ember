@@ -59,7 +59,8 @@ private object PlaybackLockManager {
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.example.ember/python"
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newFixedThreadPool(4)
+    private val streamExecutor = Executors.newFixedThreadPool(2)
 
     override fun provideFlutterEngine(context: Context): FlutterEngine? {
         return AudioServicePlugin.getFlutterEngine(context)
@@ -75,6 +76,8 @@ class MainActivity: FlutterActivity() {
     override fun onDestroy() {
         if (isFinishing) {
             PlaybackLockManager.setEnabled(this, false)
+            executor.shutdownNow()
+            streamExecutor.shutdownNow()
         }
         super.onDestroy()
     }
@@ -126,7 +129,7 @@ class MainActivity: FlutterActivity() {
                 "get_stream_url" -> {
                     val videoId = call.argument<String>("videoId")
                     val forceRefresh = call.argument<Boolean>("forceRefresh") ?: false
-                    executor.execute {
+                    streamExecutor.execute {
                         try {
                             val res = module.callAttr("get_stream_url", videoId, forceRefresh).asMap()
                             val kotlinMap = res.mapKeys { it.key.toString() }.mapValues { it.value?.toString() }

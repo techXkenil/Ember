@@ -122,6 +122,14 @@ class DownloadsScreen extends StatelessWidget {
   ) {
     final videoId = track['videoId'] ?? '';
     return BlocBuilder<AudioBloc, AudioState>(
+      buildWhen: (prev, curr) {
+        final prevActive = prev.currentTrack?['videoId'] == videoId;
+        final currActive = curr.currentTrack?['videoId'] == videoId;
+        if (!prevActive && !currActive) return false;
+        return prevActive != currActive ||
+            prev.playerState?.playing != curr.playerState?.playing ||
+            prev.isFetchingStream != curr.isFetchingStream;
+      },
       builder: (context, audioState) {
         final isCurrent = videoId.isNotEmpty &&
             audioState.currentTrack?['videoId'] == videoId;

@@ -22,3 +22,9 @@ class HomeLoadRequested extends HomeEvent {
   @override
   List<Object?> get props => [forceRefresh, mood];
 }
+
+/// Refreshes personalized shelves in the background when user taste changes
+/// (favorites, completed listens, muted artists) without jarring full reload.
+class HomeSoftRefreshRequested extends HomeEvent {
+  const HomeSoftRefreshRequested();
+}

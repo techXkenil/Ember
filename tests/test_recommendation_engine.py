@@ -69,3 +69,16 @@ def test_taste_profile_clusters_buckets_and_skip_penalty():
 
     decoded = json.loads(analyze_taste_profile(json.dumps(events)))
     assert decoded["clusters"] == profile["clusters"]
+
+
+def test_taste_profile_merges_case_variants():
+    now_ms = int(time.time() * 1000)
+    events = [
+        {"artist": "Arijit Singh", "startedAt": now_ms - 10_000, "completionRatio": 1.0},
+        {"artist": "arijit singh", "startedAt": now_ms - 5_000, "completionRatio": 1.0},
+    ]
+    profile = build_taste_profile(events)
+    affinities = profile["artist_affinities"]
+    matching_keys = [k for k in affinities if k.lower() == "arijit singh"]
+    assert len(matching_keys) == 1
+    assert affinities[matching_keys[0]] > 2.5

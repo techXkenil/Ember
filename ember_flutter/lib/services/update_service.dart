@@ -68,9 +68,11 @@ class UpdateService {
       final info = await PackageInfo.fromPlatform();
       final currentVersion = info.version;
 
-      final res = await http.get(
-        Uri.parse('https://api.github.com/repos/techXkenil/Ember/releases/latest'),
-      );
+      final res = await http
+          .get(
+            Uri.parse('https://api.github.com/repos/techXkenil/Ember/releases/latest'),
+          )
+          .timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         final tagName = (data['tag_name'] as String).replaceAll('v', '').trim();
@@ -151,7 +153,6 @@ class UpdateService {
   ) async {
     try {
       if (Platform.isAndroid) {
-        await Permission.storage.request();
         await Permission.notification.request();
       }
 
@@ -162,7 +163,12 @@ class UpdateService {
       }
       
       final savePath = "${dir.path}/Ember_Update.apk";
-      final dio = Dio();
+      final dio = Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 20),
+          receiveTimeout: const Duration(seconds: 180),
+        ),
+      );
       
       await dio.download(
         url,

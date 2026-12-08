@@ -13,7 +13,9 @@ class UpdateChecker {
       final packageInfo = await PackageInfo.fromPlatform();
       final currentVersion = packageInfo.version;
 
-      final response = await http.get(Uri.parse(_repoUrl));
+      final response = await http
+          .get(Uri.parse(_repoUrl))
+          .timeout(const Duration(seconds: 10));
       if (response.statusCode == 200) {
         final List<dynamic> files = jsonDecode(response.body);
 

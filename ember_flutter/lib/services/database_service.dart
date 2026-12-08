@@ -469,6 +469,55 @@ class DatabaseService {
     await db.delete('play_history');
   }
 
+  Future<void> clearAllPlaybackData() async {
+    final db = await instance.database;
+    await db.transaction((txn) async {
+      await txn.delete('play_history');
+      await txn.delete('play_events');
+      await txn.delete('track_stats');
+    });
+  }
+
+  Future<void> pruneExpiredCache() async {
+    try {
+      final db = await instance.database;
+      final cutoff = DateTime.now().millisecondsSinceEpoch - 86400000; // 24h
+      await db.delete(
+        'cache',
+        where: "key LIKE 'stream_url_%' AND timestamp < ?",
+        whereArgs: [cutoff],
+      );
+    } catch (_) {}
+  }
+
+  Future<void> reorderPlaylistTracks(
+    String name,
+    List<Map<String, String>> tracks,
+  ) async {
+    final db = await instance.database;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    await db.transaction((txn) async {
+      await txn.delete(
+        'playlist_tracks',
+        where: 'playlistName = ?',
+        whereArgs: [name],
+      );
+      final batch = txn.batch();
+      for (int i = 0; i < tracks.length; i++) {
+        final track = tracks[i];
+        final videoId = track['videoId'];
+        if (videoId == null || videoId.isEmpty) continue;
+        batch.insert('playlist_tracks', {
+          'playlistName': name,
+          'videoId': videoId,
+          'trackData': jsonEncode(track),
+          'timestamp': nowMs + i,
+        });
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
   // --- Favorites ---
   Future<void> toggleFavorite(Map<String, String> track) async {
     final db = await instance.database;

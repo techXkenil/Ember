@@ -1,5 +1,9 @@
 import 'package:ember_flutter/blocs/storage/storage_bloc.dart';
 import 'package:ember_flutter/blocs/storage/storage_event.dart';
+import 'package:ember_flutter/screens/home/bloc/home_bloc.dart';
+import 'package:ember_flutter/screens/home/bloc/home_event.dart';
+import 'package:ember_flutter/services/database_service.dart';
+import 'package:ember_flutter/services/recommender_service.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -219,18 +223,35 @@ class SettingsScreen extends StatelessWidget {
                           decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.05), shape: BoxShape.circle),
                           child: const Icon(Icons.history_toggle_off_rounded, color: Colors.white70, size: 20),
                         ),
-                        title: const Text('Clear Playback History', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500)),
-                        subtitle: const Text('Remove recently played tracks', style: TextStyle(color: YTColors.secondary, fontSize: 12)),
-                        onTap: () {
-                          context.read<StorageBloc>().add(StorageClearPlayHistory());
-                          ScaffoldMessenger.of(context).showSnackBar(
+                        title: const Text('Clear Playback History & Taste', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500)),
+                        subtitle: const Text('Remove recently played tracks and reset taste signals', style: TextStyle(color: YTColors.secondary, fontSize: 12)),
+                        onTap: () async {
+                          final storageBloc = context.read<StorageBloc>();
+                          final homeBloc = context.read<HomeBloc>();
+                          final messenger = ScaffoldMessenger.of(context);
+                          storageBloc.add(StorageClearPlayHistory());
+                          await RecommenderService.instance.resetAllTasteData();
+                          homeBloc.add(const HomeLoadRequested(forceRefresh: true));
+                          messenger.showSnackBar(
                             SnackBar(
-                              content: const Text('Playback history cleared'),
+                              content: const Text('Playback history and taste signals cleared'),
                               backgroundColor: YTColors.surfaceLight,
                               behavior: SnackBarBehavior.floating,
                             ),
                           );
                         },
+                      ),
+                      Divider(color: Colors.white.withValues(alpha: 0.05), height: 1, indent: 64),
+                      ListTile(
+                        leading: Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.05), shape: BoxShape.circle),
+                          child: const Icon(Icons.person_off_outlined, color: Colors.white70, size: 20),
+                        ),
+                        title: const Text('Muted Artists', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500)),
+                        subtitle: const Text('Manage artists hidden from recommendations', style: TextStyle(color: YTColors.secondary, fontSize: 12)),
+                        trailing: const Icon(Icons.chevron_right_rounded, color: Colors.white38),
+                        onTap: () => _showMutedArtistsSheet(context),
                       ),
                     ],
                   ),
@@ -264,7 +285,7 @@ class SettingsScreen extends StatelessWidget {
                     subtitle: FutureBuilder<PackageInfo>(
                       future: PackageInfo.fromPlatform(),
                       builder: (context, snapshot) {
-                        final version = snapshot.hasData ? snapshot.data!.version : '1.0.5';
+                        final version = snapshot.hasData ? snapshot.data!.version : '—';
                         return Text('v$version • Mayank & Kenil', style: const TextStyle(color: YTColors.secondary, fontSize: 12));
                       },
                     ),
@@ -286,6 +307,105 @@ class SettingsScreen extends StatelessWidget {
   }
 }
 
+void _showMutedArtistsSheet(BuildContext context) {
+  showModalBottomSheet(
+    context: context,
+    backgroundColor: YTColors.surface,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (ctx) {
+      return StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          return FutureBuilder<Set<String>>(
+            future: DatabaseService.instance.getMutedArtists(),
+            builder: (ctx, snap) {
+              final muted = (snap.data ?? const <String>{}).toList()..sort();
+              return SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 4,
+                        margin: const EdgeInsets.only(bottom: 16),
+                        decoration: BoxDecoration(
+                          color: Colors.white30,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                      const Text(
+                        'Muted Artists',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      if (snap.connectionState == ConnectionState.waiting)
+                        const Padding(
+                          padding: EdgeInsets.all(24),
+                          child: CircularProgressIndicator(),
+                        )
+                      else if (muted.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 28),
+                          child: Text(
+                            'No muted artists.',
+                            style: TextStyle(color: Colors.white54, fontSize: 14),
+                          ),
+                        )
+                      else
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 320),
+                          child: ListView.builder(
+                            shrinkWrap: true,
+                            itemCount: muted.length,
+                            itemBuilder: (_, index) {
+                              final artist = muted[index];
+                              return ListTile(
+                                title: Text(
+                                  artist,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                trailing: TextButton(
+                                  onPressed: () async {
+                                    await RecommenderService.instance
+                                        .muteArtist(artist, muted: false);
+                                    if (ctx.mounted) {
+                                      ctx.read<HomeBloc>().add(
+                                            const HomeLoadRequested(forceRefresh: true),
+                                          );
+                                      setSheetState(() {});
+                                    }
+                                  },
+                                  child: Text(
+                                    'Unmute',
+                                    style: TextStyle(color: YTColors.primary),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      );
+    },
+  );
+}
+
 class _UpdateSection extends StatefulWidget {
   final Color activePrimary;
   const _UpdateSection({required this.activePrimary});
@@ -301,7 +421,7 @@ class _UpdateSectionState extends State<_UpdateSection> {
   int? _patchNumber;
   UpdateStatus? _status;
   String? _feedback;
-  String _version = '1.0.5';
+  String _version = '—';
 
   @override
   void initState() {

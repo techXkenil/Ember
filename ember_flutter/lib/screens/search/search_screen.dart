@@ -30,6 +30,7 @@ class _SearchScreenState extends State<SearchScreen> {
   bool _isLoading = false;
   bool _hasSearched = false;
   String _currentFilter = 'All';
+  int _searchGen = 0;
 
   final List<String> _filters = [
     'All',
@@ -47,6 +48,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Future<void> _performSearch(String query) async {
     if (query.trim().isEmpty) return;
+    final gen = ++_searchGen;
     context.read<StorageBloc>().add(StorageAddSearch(query));
 
     setState(() {
@@ -55,7 +57,6 @@ class _SearchScreenState extends State<SearchScreen> {
       _results = [];
     });
 
-    // Remove plural for the api if needed, e.g., 'albums' -> 'albums' is usually fine for ytmusicapi
     String? filterKey;
     if (_currentFilter != 'All') {
       filterKey = _currentFilter.toLowerCase();
@@ -66,33 +67,36 @@ class _SearchScreenState extends State<SearchScreen> {
       filterType: filterKey,
     );
 
-    if (mounted) {
-      if (result is Success<List<Map<String, String>>>) {
-        setState(() {
-          final items = result.data.map((e) => Map<String, String>.from(e)).toList();
-          _results = SearchAlgorithm.optimizeResults(items, query);
-          _isLoading = false;
-        });
-      } else if (result is Failure<List<Map<String, String>>>) {
-        setState(() {
-          _results = [];
-          _isLoading = false;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(result.message),
-            backgroundColor: Colors.redAccent,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
+    if (!mounted || gen != _searchGen) return;
+
+    if (result is Success<List<Map<String, String>>>) {
+      setState(() {
+        final items = result.data.map((e) => Map<String, String>.from(e)).toList();
+        _results = SearchAlgorithm.optimizeResults(items, query);
+        _isLoading = false;
+      });
+    } else if (result is Failure<List<Map<String, String>>>) {
+      setState(() {
+        _results = [];
+        _isLoading = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(result.message),
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
     }
   }
 
   void _onSearchChanged(String query) {
     if (query.trim().isEmpty) {
+      _searchGen++;
+      EasyDebounce.cancel('search-debounce');
       setState(() {
         _hasSearched = false;
+        _isLoading = false;
         _results = [];
       });
       return;
@@ -150,11 +154,9 @@ class _SearchScreenState extends State<SearchScreen> {
         automaticallyImplyLeading: false, // No leading back button needed in main search tab
         title: Padding(
           padding: const EdgeInsets.only(right: 16.0),
-          child: Hero(
-            tag: 'search_bar',
-            child: Material(
-              color: Colors.transparent,
-              child: Container(
+          child: Material(
+            color: Colors.transparent,
+            child: Container(
                 height: 48,
                 decoration: BoxDecoration(
                   color: Colors.white.withValues(alpha: 0.08),
@@ -221,7 +223,6 @@ class _SearchScreenState extends State<SearchScreen> {
               ),
             ),
           ),
-        ),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(56),
           child: Container(
