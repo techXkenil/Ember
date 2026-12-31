@@ -246,12 +246,13 @@ class MainActivity: FlutterActivity() {
                         }
                     }
                 }
-                "related_tracks" -> {
+                "related_tracks", "related_only" -> {
+                    val method = if (call.method == "related_only") "related_only_json" else "related_tracks_json"
                     val videoId = call.argument<String>("videoId") ?: ""
                     val limit = call.argument<Int>("limit") ?: 24
                     executor.execute {
                         try {
-                            val res = module.callAttr("related_tracks_json", videoId, limit).toString()
+                            val res = module.callAttr(method, videoId, limit).toString()
                             runOnUiThread { result.success(res) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }

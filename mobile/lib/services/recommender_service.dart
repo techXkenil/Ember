@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:io';
+import 'recommendations/retrieval.dart';
+import 'recommendations/online_ranker.dart';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -60,6 +63,43 @@ class RecommenderService {
   Set<String> _favoriteIds = {};
   final Map<String, DateTime> _sessionCooldownArtists = {};
   final Map<String, int> _sessionSkipCounts = {};
+  OnlineRanker _model = OnlineRanker();
+  final _favoriteArtists = <String>{};
+  final _recentEnjoyed = <({int at, Set<String> artists})>[];
+  final _impressions = <String, int>{};
+  int _lastPrune = 0;
+  double _sessionMatch(Set<String> artists, int now) {
+    double total = 0, matched = 0;
+    for (final played in _recentEnjoyed) {
+      final age = now - played.at;
+      if (age < 0 || age > 1800000) continue;
+      final weight = math.exp(-age / 600000);
+      total += weight;
+      if (played.artists.any(artists.contains)) matched += weight;
+    }
+    return total == 0 ? 0 : matched / total;
+  }
+
+  Map<String, Pick> restorePicks(Map raw) {
+    final result = <String, Pick>{};
+    final decision = OnlineRanker.id();
+    if (!OnlineRanker.enabled) return result;
+    raw.forEach((id, item) {
+      if (id is! String ||
+          item is! Map ||
+          item['v'] != OnlineRanker.version ||
+          item['base'] is! num) {
+        return;
+      }
+      final vector = OnlineRanker.decode(item['x']);
+      if (vector != null) {
+        result[id] = Pick(decision, id, DatabaseService.instance.epoch,
+            (item['base'] as num).toDouble(), _model.predict(vector), vector);
+      }
+    });
+    return result;
+  }
+
   int _seedRotation = 0;
   bool _isInitialized = false;
   Future<void>? _initialization;
@@ -200,21 +240,55 @@ class RecommenderService {
     final version = _tasteVersion;
     final now = DateTime.now().millisecondsSinceEpoch;
 
+    // Online updates already incorporate subsequent plays. Rebuild on startup
+    // and once a day to discard old samples, not on every taste change.
+    final restore = OnlineRanker.enabled &&
+        (_lastPrune == 0 || now - _lastPrune >= Duration.millisecondsPerDay);
     // Load the small feedback snapshot independently from the taste profile.
     final results = await Future.wait<dynamic>([
       db.getCache('onboarding_artists'),
-      db.getPlayEvents(limit: 500),
+      db.getPlayEvents(limit: restore ? 1500 : 500),
       db.getPlayHistory(),
       db.getFavorites(),
       db.getAllPlaylists(),
       db.getTrackStatsMap(),
       loadFeedback(),
+      if (OnlineRanker.enabled) db.getImpressionCounts(now),
     ]);
 
     _artistAffinityCache.clear();
     _artistDisplayNames.clear();
     final onboardingRaw = results[0] as String?;
-    final events = results[1] as List<Map<String, dynamic>>;
+    final journal = results[1] as List<Map<String, dynamic>>;
+    final events = journal.take(500).toList();
+    if (OnlineRanker.enabled) {
+      _impressions
+        ..clear()
+        ..addAll(results[7] as Map<String, int>);
+      if (restore) {
+        final samples = journal.where((e) => e['pickLabel'] != null).toList()
+          ..sort((a, b) => (a['id'] as int).compareTo(b['id'] as int));
+        _model = OnlineRanker.replay(samples, now);
+        _lastPrune = now;
+        unawaited(db
+            .expireLearningData(now)
+            .catchError((Object e) => debugPrint('Pick retention: $e')));
+      }
+    }
+    _recentEnjoyed.clear();
+    for (final event in events) {
+      final ended = event['endedAt'] as int? ?? 0;
+      if (now - ended > 1800000 ||
+          event['skippedEarly'] == 1 ||
+          (event['playedMs'] as int? ?? 0) < 20000) {
+        continue;
+      }
+      final names = splitArtists(event['artistNormalized'] as String?)
+          .map((a) => a.toLowerCase())
+          .toSet();
+      if (names.isNotEmpty) _recentEnjoyed.add((at: ended, artists: names));
+      if (_recentEnjoyed.length == 5) break;
+    }
     final history = results[2] as List<Map<String, String>>;
     final favorites = results[3] as List<Map<String, String>>;
     final playlists = results[4] as Map<String, List<Map<String, String>>>;
@@ -269,8 +343,10 @@ class RecommenderService {
         .map((t) => t['videoId'] ?? '')
         .where((id) => id.isNotEmpty)
         .toSet();
+    _favoriteArtists.clear();
     for (final track in favorites) {
       for (final artist in splitArtists(track['artist'])) {
+        _favoriteArtists.add(artist.toLowerCase());
         _addArtistScore(artist, 4.5);
       }
     }
@@ -321,7 +397,22 @@ class RecommenderService {
   ) async {
     if (events.isEmpty) return;
     try {
-      final res = await PythonService.analyzeTasteProfile(jsonEncode(events));
+      // The Python profiler needs listening context, never learner snapshots.
+      final res = await PythonService.analyzeTasteProfile(jsonEncode([
+        for (final event in events)
+          {
+            for (final key in const [
+              'artistNormalized',
+              'artist',
+              'startedAt',
+              'timestamp',
+              'timeBucket',
+              'completionRatio',
+              'skippedEarly'
+            ])
+              if (event.containsKey(key)) key: event[key],
+          }
+      ]));
       if (revision != _profileRevision) return;
       if (res is Success<Map<String, dynamic>>) {
         final data = res.data;
@@ -428,20 +519,37 @@ class RecommenderService {
     required int playedMs,
     required int durationMs,
     String source = 'queue',
+    Listen? listen,
   }) async {
-    if (playedMs < 1500) return false;
+    if (playedMs < 1500 ||
+        listen?.unreliable == true ||
+        listen?.end == PlayEnd.failed) {
+      return false;
+    }
+    final short = DatabaseService.skippedEarly(playedMs, durationMs);
+    if (listen != null && short && (!listen.deliberate || durationMs <= 0)) {
+      return false;
+    }
     final updated = await DatabaseService.instance.recordPlayEvent(
       track: track,
       playedMs: playedMs,
       durationMs: durationMs,
       source: source,
+      listen: listen,
     );
+    if (updated == null) return false;
+    final pick = listen?.pick;
+    final label = listen?.label(playedMs, durationMs);
+    if (pick != null &&
+        label != null &&
+        pick.videoId == track['videoId'] &&
+        OnlineRanker.enabled) {
+      _model.train(pick.features, label, updated['lastPlayedAt'] as int);
+    }
 
     final ratio = playedMs / (durationMs > 0 ? durationMs : 180000);
     final skippedEarly = DatabaseService.skippedEarly(playedMs, durationMs);
-    if (updated != null) {
-      _trackStatsCache[updated['videoId'] as String] = updated;
-    }
+    _trackStatsCache[updated['videoId'] as String] = updated;
 
     for (final artist in splitArtists(track['artist'])) {
       final key = artist.toLowerCase();
@@ -520,6 +628,13 @@ class RecommenderService {
     _trackStatsCache = {};
     _sessionCooldownArtists.clear();
     _sessionSkipCounts.clear();
+    _model = OnlineRanker();
+    _lastPrune = 0;
+    _favoriteArtists.clear();
+    _recentEnjoyed.clear();
+    _impressions.clear();
+    _isInitialized = false;
+    _seedRotation = 0;
     _tasteVersion++;
   }
 
@@ -645,7 +760,21 @@ class RecommenderService {
       if (seeds.length >= maxSeeds) break;
       tryAdd(t);
     }
-    return seeds;
+    return rotate ? rotateHomeSeeds(seeds, rotation) : seeds;
+  }
+
+  /// Quick picks queries two seeds. Keep the recent anchor first and give
+  /// replay, favorite and time-of-day candidates turns in the second slot.
+  /// Retain the rest so the ranker can exclude every seed from the results.
+  static List<String> rotateHomeSeeds(List<String> seeds, int rotation) {
+    if (seeds.length < 3) return seeds;
+    final index = 1 + rotation % (seeds.length - 1);
+    return [
+      seeds.first,
+      seeds[index],
+      ...seeds.getRange(1, index),
+      ...seeds.skip(index + 1),
+    ];
   }
 
   // Skip-only history is not evidence for a replay or a seed. These songs
@@ -728,6 +857,9 @@ class RecommenderService {
     String? anchorArtist,
     Set<String> previousPicks = const {},
     bool forHome = false,
+    Map<String, Pick>? picks,
+    Set<String> reservedKeys = const {},
+    bool Function()? current,
   }) async {
     if (!_isInitialized) await initializeAffinities();
 
@@ -755,59 +887,59 @@ class RecommenderService {
       if (!forHome) ...recentCooldownIds,
     };
 
-    // Stage 1: Multi-source Candidate Generation (each seed keeps its own ranked list)
-    final List<List<Map<String, String>>> sourceLists = [];
     final cleanSeeds = seedIds
         .where((s) =>
             s.isNotEmpty && s != 'default' && !_suppressedIds.contains(s))
         .toSet()
         .toList();
-
-    try {
-      if (cleanSeeds.isEmpty) {
-        final topArtists = getTopArtistNames(limit: 4);
-        final fallbackFutures = <Future<Result<List<Map<String, String>>>>>[];
-        if (topArtists.isNotEmpty) {
-          for (final a in topArtists.take(3)) {
-            fallbackFutures.add(PythonService.search(a, filterType: "songs"));
-          }
-          fallbackFutures.add(PythonService.moodMix('Energize', limit: 18));
-        } else {
-          fallbackFutures.addAll([
-            PythonService.moodMix('Energize', limit: 16),
-            PythonService.moodMix('Chill', limit: 16),
-            PythonService.search("top hits songs", filterType: "songs"),
-          ]);
-        }
-        sourceLists.addAll(await collectSources(fallbackFutures));
-      } else {
-        final futures = <Future<Result<List<Map<String, String>>>>>[
-          ...cleanSeeds
-              .take(forHome ? 2 : 3)
-              .map((id) => PythonService.similar(id)),
-          if (includeRelatedGraph)
-            PythonService.relatedTracks(cleanSeeds.first, limit: 24),
-        ];
-
-        // On Home, anchor with top artist so favorite artists stay represented
-        if (forHome) {
-          final topArtists = anchorArtist == null
-              ? getTopArtistNames(limit: 1)
-              : [anchorArtist];
-          for (final a in topArtists) {
-            futures.add(PythonService.search(a, filterType: "songs"));
-          }
-        }
-
-        sourceLists.addAll(await collectSources(futures));
-      }
-    } catch (e) {
-      debugPrint("Candidate retrieval failed: $e");
+    final sources = <SongSource>[];
+    void artistSearch(String name) {
+      sources.add(SongSource(SourceRole.artist, 'artist:${name.toLowerCase()}',
+          () => PythonService.search(name, filterType: 'songs')));
     }
 
-    List<Map<String, String>> rank(List<List<Map<String, String>>> sources) =>
+    if (cleanSeeds.isEmpty) {
+      final artists = getTopArtistNames(limit: 3);
+      for (final artist in artists) {
+        artistSearch(artist);
+      }
+      sources.add(SongSource(
+          SourceRole.broad,
+          'energize',
+          () => PythonService.moodMix('Energize',
+              limit: artists.isEmpty ? 16 : 18)));
+      if (artists.isEmpty) {
+        sources.add(SongSource(SourceRole.broad, 'hits',
+            () => PythonService.search('top hits songs', filterType: 'songs')));
+        sources.add(SongSource(SourceRole.broad, 'chill',
+            () => PythonService.moodMix('Chill', limit: 16)));
+      }
+    } else {
+      for (final seed in cleanSeeds.take(forHome ? 2 : 3)) {
+        sources.add(SongSource(
+            seed == cleanSeeds.first
+                ? SourceRole.primary
+                : SourceRole.secondary,
+            'seed:$seed',
+            () => PythonService.similar(seed)));
+      }
+      if (includeRelatedGraph) {
+        sources.add(SongSource(SourceRole.related, 'seed:${cleanSeeds.first}',
+            () => PythonService.relatedTracks(cleanSeeds.first, limit: 24)));
+      }
+      if (forHome) {
+        final name = anchorArtist ?? getTopArtistNames(limit: 1).firstOrNull;
+        if (name != null) artistSearch(name);
+      }
+    }
+
+    SongList rank(List<SongList> lists,
+            {bool local = false, bool preview = false}) =>
         rankAndFilterCandidates(
-          sourceLists: sources,
+          sourceLists: lists,
+          sources: local ? null : sources,
+          reservedKeys: reservedKeys,
+          picks: preview ? null : picks,
           excludeIds: {...hardExcluded, ...seedIds},
           recentCooldownIds: recentCooldownIds,
           previousPicks: previousPicks,
@@ -817,23 +949,78 @@ class RecommenderService {
           limit: limit,
           forHome: forHome,
         );
-    final ranked = rank(sourceLists);
+
+    final quick = picks != null;
+    final needed = math.min(limit, quick ? 16 : 12);
+    final batches = await SourcePlan.fetch(sources,
+        current: current,
+        parallel: quick ? 2 : sources.length,
+        budget: Duration(milliseconds: quick ? 2100 : 5000),
+        grace: Duration(milliseconds: quick ? 120 : 350), sufficient: (lists) {
+      if (lists.fold<int>(0, (sum, l) => sum + l.length) < needed) return false;
+      final eligible = rank(lists, preview: true);
+      return eligible.length >= needed &&
+          (!quick ||
+              eligible
+                      .map((t) =>
+                          splitArtists(t['artist']).firstOrNull?.toLowerCase())
+                      .whereType<String>()
+                      .toSet()
+                      .length >=
+                  4);
+    });
+    if (current?.call() == false) return [];
+    final ranked = rank(batches);
     if (ranked.isNotEmpty) return ranked;
 
     // Sources can be non-empty yet consist entirely of repeats or muted songs.
     final downloads = await db.getAllDownloads();
-    final favorites = await db.getFavorites();
+    if (quick) {
+      final available = await playableDownloads(downloads, current: current);
+      if (current?.call() == false) return [];
+      final local = rank([available], local: true);
+      if (local.isNotEmpty) return local;
+      return rank([await db.getFavorites()], local: true);
+    }
     return rank([
       downloads
           .map((d) => Map<String, String>.from(d['trackData'] as Map))
           .toList(),
-      favorites,
-    ]);
+      await db.getFavorites(),
+    ], local: true);
+  }
+
+  // Bound filesystem work on a failed refresh even for very large libraries.
+  @visibleForTesting
+  static Future<SongList> playableDownloads(List<Map<String, dynamic>> rows,
+      {bool Function()? current}) async {
+    final result = <Song>[];
+    final limit = math.min(rows.length, 80);
+    for (var i = 0; i < limit; i += 8) {
+      if (current?.call() == false) return [];
+      final block = rows.sublist(i, math.min(i + 8, limit));
+      final songs = await Future.wait(block.map((row) async {
+        final path = row['filePath'];
+        final song = row['trackData'];
+        if (path is! String || path.isEmpty || song is! Song) return null;
+        try {
+          if (await File(path).length() > 0) return song;
+        } on FileSystemException {
+          // A stale download record is not an offline candidate.
+        }
+        return null;
+      }));
+      result.addAll(songs.whereType<Song>());
+    }
+    return result;
   }
 
   /// Shared Stage 2 + Stage 3 scorer, deduplicator, and artist-diversity re-ranker.
   List<Map<String, String>> rankAndFilterCandidates({
     required List<List<Map<String, String>>> sourceLists,
+    List<SongSource>? sources,
+    Set<String> reservedKeys = const {},
+    Map<String, Pick>? picks,
     Set<String> excludeIds = const {},
     Set<String> recentCooldownIds = const {},
     Set<String> previousPicks = const {},
@@ -846,7 +1033,10 @@ class RecommenderService {
     if (limit <= 0) return [];
     final Map<String, Map<String, String>> candidateById = {};
     final Map<String, double> baseScores = {};
-    final Map<String, int> appearances = {};
+    final groups = <String, Set<String>>{};
+    final ranks = <String, List<double>>{};
+    final bestRank = <String, int>{};
+    final decision = picks == null ? '' : OnlineRanker.id();
     final String bucket = DatabaseService.currentTimeBucket();
     final Map<String, double> bucketWeights =
         _timeBucketAffinities[bucket] ?? const {};
@@ -861,7 +1051,8 @@ class RecommenderService {
       final seenInSource = <String>{};
       final double seedWeight = !forHome
           ? (sIdx == 0 ? 1.25 : (sIdx == 1 ? 1.10 : 0.90))
-          : (sIdx == 0 ? 1.15 : (sIdx == 1 ? 1.0 : 0.9));
+          : sources?[sIdx].homeWeight ??
+              (sIdx == 0 ? 1.15 : (sIdx == 1 ? 1.0 : 0.9));
       for (int rank = 0; rank < list.length; rank++) {
         final track = list[rank];
         final videoId = track['videoId'];
@@ -880,7 +1071,14 @@ class RecommenderService {
         }
 
         candidateById.putIfAbsent(videoId, () => track);
-        appearances[videoId] = (appearances[videoId] ?? 0) + 1;
+        final source = sources?[sIdx];
+        (groups[videoId] ??= {}).add(source?.group ?? 'list:$sIdx');
+        bestRank[videoId] = math.min(bestRank[videoId] ?? rank, rank);
+        if (picks != null && source != null && source.role.index < 4) {
+          final vector = ranks[videoId] ??= List<double>.filled(4, 0);
+          vector[source.role.index] =
+              math.max(vector[source.role.index], 3 / (3 + rank));
+        }
         final rankScore = seedWeight * (70.0 / (rank + 3.0));
         baseScores[videoId] = (baseScores[videoId] ?? 0.0) + rankScore;
       }
@@ -892,7 +1090,7 @@ class RecommenderService {
     final Map<String, double> finalScores = {};
     candidateById.forEach((videoId, track) {
       double score = baseScores[videoId] ?? 0.0;
-      final count = appearances[videoId] ?? 1;
+      final count = groups[videoId]!.length;
       if (count > 1) {
         score += 20.0 * (count - 1); // Multi-seed consensus
       }
@@ -980,21 +1178,60 @@ class RecommenderService {
         score -= 28; // Let a new single-source pick compete on manual refresh.
       }
       finalScores[videoId] = score;
+      if (picks != null && OnlineRanker.enabled) {
+        final artists = trackArtists.map((a) => a.toLowerCase()).toSet();
+        double scale(double value) => value <= 0 ? 0 : value / (value + 5);
+        final n = stats?['playCount'] as int? ?? 0;
+        final c = stats?['completeCount'] as int? ?? 0;
+        final x = <double>[
+          ...(ranks[videoId] ?? const [0.0, 0.0, 0.0, 0.0]),
+          math.min(3, count) / 3,
+          scale(maxAffinityBonus),
+          scale(maxTimeBonus),
+          scale(maxGraphBonus),
+          _sessionMatch(artists, nowMs),
+          sharesArtistOrCluster(currentArtist, track['artist']) ? 1 : 0,
+          historyIds.contains(videoId) || n > 0 ? 0 : 1,
+          artists.any(_favoriteArtists.contains) ? 1 : 0,
+          isDerivativeVariant(track['title']) ? 1 : 0,
+          math.min(4, _impressions[videoId] ?? 0) / 4,
+          math.min(2, recentSkipCount) / 2,
+          (c + 1) / (n + 2),
+        ];
+        picks[videoId] = Pick(decision, videoId, DatabaseService.instance.epoch,
+            score, _model.predict(x), x);
+      }
     });
-
+    if (picks != null &&
+        picks.isNotEmpty &&
+        OnlineRanker.trial &&
+        _model.ready) {
+      final mean =
+          picks.values.fold<double>(0, (sum, p) => sum + p.prediction) /
+              picks.length;
+      finalScores.updateAll((id, score) =>
+          score + _model.adjustment(picks[id]!.prediction, mean));
+    }
     final sorted = candidateById.values.toList()
-      ..sort((a, b) => (finalScores[b['videoId']] ?? 0.0)
-          .compareTo(finalScores[a['videoId']] ?? 0.0));
+      ..sort((a, b) {
+        final left = a['videoId']!, right = b['videoId']!;
+        final byScore = finalScores[right]!.compareTo(finalScores[left]!);
+        if (byScore != 0) return byScore;
+        final byRank = bestRank[left]!.compareTo(bestRank[right]!);
+        return byRank != 0 ? byRank : left.compareTo(right);
+      });
 
-    // Deduplicate identical songs uploaded under different videoIds
-    final Set<String> seenTrackKeys = {
+    final seenTrackKeys = <String>{
+      ...reservedKeys,
       if ((seedTitle ?? '').isNotEmpty)
         normalizeTrackKey(seedTitle, currentArtist),
     };
     final List<Map<String, String>> deduped = [];
     for (final track in sorted) {
       final key = normalizeTrackKey(track['title'], track['artist']);
-      if (key != '|' && !seenTrackKeys.add(key)) {
+      if (!key.startsWith('|') &&
+          !key.endsWith('|') &&
+          !seenTrackKeys.add(key)) {
         continue;
       }
       deduped.add(track);

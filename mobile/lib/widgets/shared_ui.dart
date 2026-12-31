@@ -1,4 +1,5 @@
 import 'dart:ui';
+import '../services/recommendations/online_ranker.dart';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -401,9 +402,13 @@ class SharedUI {
     }
   }
 
-  static void playFromList(BuildContext context, List<Map<String, String>> list, int index) {
+  static void playFromList(
+      BuildContext context, List<Map<String, String>> list, int index,
+      {Pick? pick}) {
     HapticFeedback.selectionClick();
-    context.read<AudioBloc>().add(AudioPlayQueue(list, startIndex: index));
+    context
+        .read<AudioBloc>()
+        .add(AudioPlayQueue(list, startIndex: index, pick: pick));
   }
 
   static Widget buildHorizontalList(List<Map<String, String>> items, {String listId = 'default'}) {

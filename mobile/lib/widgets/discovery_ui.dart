@@ -72,7 +72,7 @@ class DiscoveryFilters extends StatelessWidget {
       selected: active,
       button: true,
       child: InkWell(
-        borderRadius: BorderRadius.circular(24),
+        borderRadius: BorderRadius.circular(moods ? 12 : 24),
         onTap: () => onSelect(label),
         child: Container(
           constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
@@ -81,15 +81,21 @@ class DiscoveryFilters extends StatelessWidget {
             duration: const Duration(milliseconds: 200),
             curve: Curves.easeOutCubic,
             decoration: BoxDecoration(
-              color: active ? color : Colors.white.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(
-                color: active
-                    ? color.withValues(alpha: 0.5)
-                    : Colors.white.withValues(alpha: 0.08),
-                width: 1,
-              ),
-              boxShadow: active
+              color: active
+                  ? color
+                  : moods
+                      ? YTColors.surfaceLight
+                      : Colors.white.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(moods ? 12 : 24),
+              border: moods
+                  ? null
+                  : Border.all(
+                      color: active
+                          ? color.withValues(alpha: 0.5)
+                          : Colors.white.withValues(alpha: 0.08),
+                      width: 1,
+                    ),
+              boxShadow: active && !moods
                   ? [
                       BoxShadow(
                         color: color.withValues(alpha: 0.25),
@@ -100,11 +106,13 @@ class DiscoveryFilters extends StatelessWidget {
                   : null,
             ),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
+              padding: EdgeInsets.symmetric(
+                  horizontal: moods ? 13 : 15, vertical: 9),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 if (moods) ...[
                   Icon(mood?.icon ?? Icons.graphic_eq_rounded,
-                      size: 17, color: active ? Colors.black : color),
+                      size: 17,
+                      color: active ? Colors.black : YTColors.secondary),
                   const SizedBox(width: 6),
                 ],
                 Text(label,
@@ -268,9 +276,8 @@ class DiscoveryRow extends StatelessWidget {
                               height: 1.25,
                               fontWeight:
                                   featured ? FontWeight.w700 : FontWeight.w600,
-                              color: isCurrent
-                                  ? YTColors.primary
-                                  : Colors.white)),
+                              color:
+                                  isCurrent ? YTColors.primary : Colors.white)),
                     ),
                     const SizedBox(height: 4),
                     Text(subtitle,

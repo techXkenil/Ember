@@ -1,6 +1,5 @@
-import 'dart:ui';
+import 'dart:math' as math;
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,10 +13,10 @@ import '../blocs/storage/storage_bloc.dart';
 import '../blocs/storage/storage_event.dart';
 import '../blocs/storage/storage_state.dart';
 import '../screens/player/full_player_screen.dart';
+import 'discovery_ui.dart';
 
 class MiniPlayer extends StatefulWidget {
-  final bool floating;
-  const MiniPlayer({super.key, this.floating = false});
+  const MiniPlayer({super.key});
 
   @override
   State<MiniPlayer> createState() => _MiniPlayerState();
@@ -36,7 +35,8 @@ class _MiniPlayerState extends State<MiniPlayer>
   // Holds the target track briefly right after a committed swipe finishes so
   // there is never a 1-frame snap-back flash before AudioBloc updates state.
   Map<String, String>? _pendingCommitTrack;
-  int _pendingCommitDirection = 0; // -1 = swiped left (next), +1 = swiped right (prev)
+  int _pendingCommitDirection =
+      0; // -1 = swiped left (next), +1 = swiped right (prev)
   int _lastSwitchDirection = 0;
 
   @override
@@ -219,30 +219,7 @@ class _MiniPlayerState extends State<MiniPlayer>
         audioBloc.player.audioSource == null && state.resumePositionMs != null;
     return Row(
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: CachedNetworkImage(
-            imageUrl: track['artworkUrl'] ?? '',
-            width: 44,
-            height: 44,
-            memCacheWidth: 120,
-            fit: BoxFit.cover,
-            placeholder: (c, u) => Container(
-              width: 44,
-              height: 44,
-              color: YTColors.surfaceLight,
-            ),
-            errorWidget: (c, e, s) => Container(
-              width: 44,
-              height: 44,
-              color: YTColors.surfaceLight,
-              child: const Icon(
-                Icons.music_note,
-                color: YTColors.secondary,
-              ),
-            ),
-          ),
-        ),
+        DiscoveryCover(track, size: 44, radius: 7, showPlaying: false),
         const SizedBox(width: 12),
         Expanded(
           child: Column(
@@ -253,9 +230,10 @@ class _MiniPlayerState extends State<MiniPlayer>
                 track['title'] ?? 'Unknown',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontWeight: FontWeight.w500,
-                  color: YTColors.primary,
+                style: const TextStyle(
+                  height: 1.25,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
                   fontSize: 15,
                 ),
               ),
@@ -267,12 +245,10 @@ class _MiniPlayerState extends State<MiniPlayer>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: showResume
-                      ? YTColors.primary.withValues(alpha: 0.8)
-                      : YTColors.secondary,
+                  height: 1.25,
+                  color: showResume ? YTColors.accent : YTColors.secondary,
                   fontSize: 13,
-                  fontWeight:
-                      showResume ? FontWeight.bold : FontWeight.normal,
+                  fontWeight: showResume ? FontWeight.bold : FontWeight.normal,
                 ),
               ),
             ],
@@ -305,11 +281,11 @@ class _MiniPlayerState extends State<MiniPlayer>
 
         final audioBloc = context.read<AudioBloc>();
         final queueIndex = _resolveQueueIndex(state, audioBloc.player);
-        final prevTrack =
-            (queueIndex > 0) ? state.queue[queueIndex - 1] : null;
-        final nextTrack = (queueIndex >= 0 && queueIndex + 1 < state.queue.length)
-            ? state.queue[queueIndex + 1]
-            : null;
+        final prevTrack = (queueIndex > 0) ? state.queue[queueIndex - 1] : null;
+        final nextTrack =
+            (queueIndex >= 0 && queueIndex + 1 < state.queue.length)
+                ? state.queue[queueIndex + 1]
+                : null;
 
         final displayedTrack = _pendingCommitTrack ?? track;
         final displayedQueueIndex = _pendingCommitTrack != null
@@ -322,6 +298,13 @@ class _MiniPlayerState extends State<MiniPlayer>
         final playing = playerState?.playing ?? false;
         final processingState = playerState?.processingState;
 
+        final scaler = MediaQuery.textScalerOf(context);
+        final height =
+            math.max(64.0, (scaler.scale(15) + scaler.scale(13)) * 1.25 + 20);
+        final reduceMotion = MediaQuery.disableAnimationsOf(context);
+        final buffering = state.isFetchingStream ||
+            processingState == ProcessingState.loading ||
+            processingState == ProcessingState.buffering;
         return GestureDetector(
           onVerticalDragEnd: (details) {
             if (details.primaryVelocity != null) {
@@ -375,299 +358,234 @@ class _MiniPlayerState extends State<MiniPlayer>
           ),
           onHorizontalDragCancel: _onHorizontalDragCancel,
           onTap: () => _openFullPlayer(context),
-          child: Padding(
-            padding: widget.floating
-                ? const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0)
-                : EdgeInsets.zero,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: widget.floating
-                    ? BorderRadius.circular(22)
-                    : BorderRadius.zero,
-                border: widget.floating
-                    ? Border.all(
-                        color: Colors.white.withValues(alpha: 0.14),
-                        width: 1,
-                      )
-                    : Border(
-                        top: BorderSide(
-                          color: Colors.white.withValues(alpha: 0.08),
-                          width: 0.75,
-                        ),
-                      ),
-                boxShadow: widget.floating
-                    ? [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.36),
-                          blurRadius: 20,
-                          offset: const Offset(0, 8),
-                        ),
-                      ]
-                    : null,
-              ),
-              child: ClipRRect(
-                borderRadius: widget.floating
-                    ? BorderRadius.circular(22)
-                    : BorderRadius.zero,
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 22.0, sigmaY: 22.0),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 280),
-                    curve: Curves.easeOut,
-                    color: state.dominantColor?.withValues(
-                          alpha: widget.floating ? 0.62 : 0.82,
-                        ) ??
-                        YTColors.surface.withValues(
-                          alpha: widget.floating ? 0.78 : 0.90,
-                        ),
-                    height: 64,
-                    child: Stack(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(left: 16.0, right: 8.0),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: LayoutBuilder(
-                              builder: (context, constraints) {
-                                _viewportWidth = constraints.maxWidth;
-                                final w = _viewportWidth;
-                                final isSliding = _isDragging ||
-                                    _dragOffset.abs() > 0.5;
+          child: AnimatedContainer(
+            duration: reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 180),
+            height: height,
+            color: Color.alphaBlend(
+              (state.dominantColor ?? YTColors.primary).withValues(alpha: .14),
+              YTColors.surfaceLight,
+            ),
+            child: Stack(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(left: 16.0, right: 8.0),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            _viewportWidth = constraints.maxWidth;
+                            final w = _viewportWidth;
+                            final isSliding =
+                                _isDragging || _dragOffset.abs() > 0.5;
 
-                                if (isSliding) {
-                                  return ClipRect(
-                                    child: Stack(
-                                      clipBehavior: Clip.hardEdge,
-                                      children: [
-                                        if (_dragOffset > 0 && prevTrack != null)
-                                          Transform.translate(
-                                            offset: Offset(_dragOffset - w, 0),
-                                            child: _buildTrackTile(
-                                              prevTrack,
-                                              audioBloc,
-                                              state,
-                                            ),
-                                          ),
-                                        Transform.translate(
-                                          offset: Offset(_dragOffset, 0),
-                                          child: _buildTrackTile(
-                                            displayedTrack,
-                                            audioBloc,
-                                            state,
-                                          ),
+                            if (isSliding) {
+                              return ClipRect(
+                                child: Stack(
+                                  clipBehavior: Clip.hardEdge,
+                                  children: [
+                                    if (_dragOffset > 0 && prevTrack != null)
+                                      Transform.translate(
+                                        offset: Offset(_dragOffset - w, 0),
+                                        child: _buildTrackTile(
+                                          prevTrack,
+                                          audioBloc,
+                                          state,
                                         ),
-                                        if (_dragOffset < 0 && nextTrack != null)
-                                          Transform.translate(
-                                            offset: Offset(_dragOffset + w, 0),
-                                            child: _buildTrackTile(
-                                              nextTrack,
-                                              audioBloc,
-                                              state,
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  );
-                                }
-
-                                final skipSwitchAnim =
-                                    _suppressNextSwitchAnimation;
-                                if (skipSwitchAnim) {
-                                  WidgetsBinding.instance
-                                      .addPostFrameCallback((_) {
-                                    if (mounted) {
-                                      _suppressNextSwitchAnimation = false;
-                                    }
-                                  });
-                                }
-
-                                return ClipRect(
-                                  child: AnimatedSwitcher(
-                                    duration: skipSwitchAnim
-                                        ? Duration.zero
-                                        : const Duration(milliseconds: 220),
-                                    switchInCurve: Curves.easeOutCubic,
-                                    switchOutCurve: Curves.easeInCubic,
-                                    transitionBuilder: (child, animation) {
-                                      final dir = _lastSwitchDirection != 0
-                                          ? _lastSwitchDirection
-                                          : -1;
-                                      final isIncoming = child.key == trackKey;
-                                      final offsetTween = isIncoming
-                                          ? Tween<Offset>(
-                                              begin: Offset(-dir * 0.28, 0),
-                                              end: Offset.zero,
-                                            )
-                                          : Tween<Offset>(
-                                              begin: Offset(dir * 0.28, 0),
-                                              end: Offset.zero,
-                                            );
-                                      return FadeTransition(
-                                        opacity: animation,
-                                        child: SlideTransition(
-                                          position:
-                                              animation.drive(offsetTween),
-                                          child: child,
-                                        ),
-                                      );
-                                    },
-                                    child: KeyedSubtree(
-                                      key: trackKey,
+                                      ),
+                                    Transform.translate(
+                                      offset: Offset(_dragOffset, 0),
                                       child: _buildTrackTile(
                                         displayedTrack,
                                         audioBloc,
                                         state,
                                       ),
                                     ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          BlocBuilder<StorageBloc, StorageState>(
-                            builder: (context, storage) {
-                              final isFav = storage.isFavorite(
-                                displayedTrack['videoId'] ?? '',
-                              );
-                              return IconButton(
-                                icon: Icon(
-                                  isFav
-                                      ? Icons.favorite
-                                      : Icons.favorite_border,
-                                  color: isFav ? Colors.redAccent : YTColors.primary,
-                                  size: 20,
+                                    if (_dragOffset < 0 && nextTrack != null)
+                                      Transform.translate(
+                                        offset: Offset(_dragOffset + w, 0),
+                                        child: _buildTrackTile(
+                                          nextTrack,
+                                          audioBloc,
+                                          state,
+                                        ),
+                                      ),
+                                  ],
                                 ),
-                              onPressed: () {
-                                HapticFeedback.selectionClick();
-                                context.read<StorageBloc>().add(
-                                      StorageToggleFavorite(displayedTrack),
-                                    );
-                              },
-                            );
-                          },
-                        ),
-                        Builder(
-                          builder: (context) {
-                            Widget playPauseBtn;
-                            if (state.isFetchingStream ||
-                                processingState == ProcessingState.loading ||
-                                processingState ==
-                                    ProcessingState.buffering) {
-                              playPauseBtn = Padding(
-                                key: const ValueKey('loading'),
-                                padding: const EdgeInsets.all(12.0),
-                                child: SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: YTColors.primary,
-                                  ),
-                                ),
-                              );
-                            } else if (playing) {
-                              playPauseBtn = IconButton(
-                                key: const ValueKey('pause'),
-                                icon: Icon(
-                                  Icons.pause,
-                                  color: YTColors.primary,
-                                  size: 28,
-                                ),
-                                onPressed: () {
-                                  HapticFeedback.selectionClick();
-                                  audioBloc.add(AudioPause());
-                                },
-                              );
-                            } else {
-                              playPauseBtn = IconButton(
-                                key: const ValueKey('play'),
-                                icon: Icon(
-                                  Icons.play_arrow,
-                                  color: YTColors.primary,
-                                  size: 28,
-                                ),
-                                onPressed: () {
-                                  HapticFeedback.selectionClick();
-                                  audioBloc.add(AudioResume());
-                                },
                               );
                             }
-                            return AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 250),
-                              transitionBuilder: (child, anim) =>
-                                  ScaleTransition(
-                                scale: anim,
-                                child: child,
+
+                            final skipSwitchAnim = _suppressNextSwitchAnimation;
+                            if (skipSwitchAnim) {
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                if (mounted) {
+                                  _suppressNextSwitchAnimation = false;
+                                }
+                              });
+                            }
+
+                            return ClipRect(
+                              child: AnimatedSwitcher(
+                                duration: skipSwitchAnim || reduceMotion
+                                    ? Duration.zero
+                                    : const Duration(milliseconds: 220),
+                                switchInCurve: Curves.easeOutCubic,
+                                switchOutCurve: Curves.easeInCubic,
+                                transitionBuilder: (child, animation) {
+                                  final dir = _lastSwitchDirection != 0
+                                      ? _lastSwitchDirection
+                                      : -1;
+                                  final isIncoming = child.key == trackKey;
+                                  final offsetTween = isIncoming
+                                      ? Tween<Offset>(
+                                          begin: Offset(-dir * 0.28, 0),
+                                          end: Offset.zero,
+                                        )
+                                      : Tween<Offset>(
+                                          begin: Offset(dir * 0.28, 0),
+                                          end: Offset.zero,
+                                        );
+                                  return FadeTransition(
+                                    opacity: animation,
+                                    child: SlideTransition(
+                                      position: animation.drive(offsetTween),
+                                      child: child,
+                                    ),
+                                  );
+                                },
+                                child: KeyedSubtree(
+                                  key: trackKey,
+                                  child: _buildTrackTile(
+                                    displayedTrack,
+                                    audioBloc,
+                                    state,
+                                  ),
+                                ),
                               ),
-                              child: playPauseBtn,
                             );
                           },
                         ),
-                        IconButton(
-                          icon: Icon(
-                            Icons.skip_next,
-                            color: YTColors.primary,
-                            size: 28,
-                          ),
-                          onPressed: () {
-                            HapticFeedback.selectionClick();
-                            _lastSwitchDirection = -1;
-                            audioBloc.add(AudioSeekToNext());
-                          },
-                        ),
-                        ],
                       ),
-                    ),
-                    Positioned(
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
-                      child: StreamBuilder<Duration>(
-                        stream: audioBloc.player.positionStream,
-                        builder: (context, posSnap) {
-                          return StreamBuilder<Duration?>(
-                            stream: audioBloc.player.durationStream,
-                            builder: (context, durSnap) {
-                              final duration = durSnap.data ?? Duration.zero;
-                              final position = posSnap.data ?? Duration.zero;
-                              final fallbackTotalMs =
-                                  _parseDurationString(displayedTrack['duration']);
-                              final totalMs = duration.inMilliseconds > 0
-                                  ? duration.inMilliseconds
-                                  : fallbackTotalMs;
-                              double progress = 0.0;
-                              if (totalMs > 0) {
-                                final effectivePosMs =
-                                    (audioBloc.player.audioSource == null &&
-                                            state.resumePositionMs != null)
-                                        ? state.resumePositionMs!
-                                        : position.inMilliseconds;
-                                progress = effectivePosMs / totalMs;
-                              }
-                              progress = progress.clamp(0.0, 1.0);
-                              return LinearProgressIndicator(
-                                value: progress,
-                                backgroundColor: Colors.transparent,
-                                valueColor: AlwaysStoppedAnimation<Color>(
-                                  YTColors.primary,
-                                ),
-                                minHeight: 1.5,
-                              );
+                      const SizedBox(width: 4),
+                      BlocBuilder<StorageBloc, StorageState>(
+                        builder: (context, storage) {
+                          final isFav = storage.isFavorite(
+                            displayedTrack['videoId'] ?? '',
+                          );
+                          return IconButton(
+                            tooltip: isFav
+                                ? 'Remove from favorites'
+                                : 'Add to favorites',
+                            icon: Icon(
+                              isFav
+                                  ? Icons.favorite_rounded
+                                  : Icons.favorite_border_rounded,
+                              color: isFav ? YTColors.primary : Colors.white,
+                              size: 22,
+                            ),
+                            onPressed: () {
+                              HapticFeedback.selectionClick();
+                              context
+                                  .read<StorageBloc>()
+                                  .add(StorageToggleFavorite(displayedTrack));
                             },
                           );
                         },
                       ),
-                    ),
-                  ],
+                      IconButton(
+                        tooltip: buffering
+                            ? 'Loading track'
+                            : playing
+                                ? 'Pause'
+                                : 'Play',
+                        padding: EdgeInsets.zero,
+                        icon: CircleAvatar(
+                          radius: 18,
+                          backgroundColor: YTColors.primary,
+                          child: buffering
+                              ? const SizedBox.square(
+                                  dimension: 20,
+                                  child: CircularProgressIndicator(
+                                    color: Colors.black,
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : Icon(
+                                  playing
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded,
+                                  color: Colors.black,
+                                  size: 26,
+                                ),
+                        ),
+                        onPressed: buffering
+                            ? null
+                            : () {
+                                HapticFeedback.selectionClick();
+                                audioBloc.add(
+                                    playing ? AudioPause() : AudioResume());
+                              },
+                      ),
+                      IconButton(
+                        tooltip: 'Next track',
+                        icon: const Icon(Icons.skip_next_rounded,
+                            color: Colors.white, size: 28),
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          _lastSwitchDirection = -1;
+                          audioBloc.add(AudioSeekToNext());
+                        },
+                      ),
+                    ],
+                  ),
                 ),
-              ),
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: StreamBuilder<Duration>(
+                    stream: audioBloc.player.positionStream,
+                    builder: (context, posSnap) {
+                      return StreamBuilder<Duration?>(
+                        stream: audioBloc.player.durationStream,
+                        builder: (context, durSnap) {
+                          final duration = durSnap.data ?? Duration.zero;
+                          final position = posSnap.data ?? Duration.zero;
+                          final fallbackTotalMs =
+                              _parseDurationString(displayedTrack['duration']);
+                          final totalMs = duration.inMilliseconds > 0
+                              ? duration.inMilliseconds
+                              : fallbackTotalMs;
+                          double progress = 0.0;
+                          if (totalMs > 0) {
+                            final effectivePosMs =
+                                (audioBloc.player.audioSource == null &&
+                                        state.resumePositionMs != null)
+                                    ? state.resumePositionMs!
+                                    : position.inMilliseconds;
+                            progress = effectivePosMs / totalMs;
+                          }
+                          progress = progress.clamp(0.0, 1.0);
+                          return LinearProgressIndicator(
+                            value: progress,
+                            semanticsLabel: 'Playback position',
+                            backgroundColor: Colors.white24,
+                            valueColor: AlwaysStoppedAnimation<Color>(
+                              YTColors.primary,
+                            ),
+                            minHeight: 2,
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
             ),
           ),
-        ),
-      ),
-    );
+        );
       },
     );
   }
@@ -676,12 +594,15 @@ class _MiniPlayerState extends State<MiniPlayer>
     Navigator.push(
       context,
       PageRouteBuilder(
-        pageBuilder: (context, animation, secondaryAnimation) => const FullPlayerScreen(),
+        pageBuilder: (context, animation, secondaryAnimation) =>
+            const FullPlayerScreen(),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           const begin = Offset(0.0, 1.0);
           const end = Offset.zero;
-          var tween = Tween(begin: begin, end: end).chain(CurveTween(curve: Curves.fastOutSlowIn));
-          return SlideTransition(position: animation.drive(tween), child: child);
+          var tween = Tween(begin: begin, end: end)
+              .chain(CurveTween(curve: Curves.fastOutSlowIn));
+          return SlideTransition(
+              position: animation.drive(tween), child: child);
         },
       ),
     );

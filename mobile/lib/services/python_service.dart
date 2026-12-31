@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'recommendations/retrieval.dart';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -155,11 +156,13 @@ class PythonService {
 
     final Future<Result<List<Map<String, String>>>> future = (() async {
       try {
-        final dynamic result = await _channel.invokeMethod('search', {
-          'query': cleanQuery,
-          'filter': filterType,
-          'interactive': interactive,
-        }).timeout(const Duration(seconds: 8));
+        final dynamic result = await HomeRequests.submit(
+            () => _channel.invokeMethod('search', {
+                  'query': cleanQuery,
+                  'filter': filterType,
+                  'interactive': interactive,
+                }),
+            const Duration(seconds: 8));
         final data = _decodeSongList(result);
         if (data.isNotEmpty) {
           _previewIndex = null;
@@ -201,9 +204,11 @@ class PythonService {
 
     final Future<Result<List<Map<String, String>>>> future = (() async {
       try {
-        final dynamic result = await _channel.invokeMethod('similar', {
-          'seedId': cleanId,
-        }).timeout(const Duration(seconds: 10));
+        final dynamic result = await HomeRequests.submit(
+            () => _channel.invokeMethod('similar', {
+                  'seedId': cleanId,
+                }),
+            const Duration(seconds: 10));
         final data = _decodeSongList(result);
         if (data.isNotEmpty) {
           _putBounded(_similarMemCache, cleanId, data, _recCacheTtlMs);
@@ -445,8 +450,12 @@ class PythonService {
 
     final Future<Result<List<Map<String, dynamic>>>> future = (() async {
       try {
-        final String result = await _channel.invokeMethod('get_home')
-            .timeout(const Duration(seconds: 8));
+        final result = await HomeRequests.submit(
+            () => _channel.invokeMethod<String>('get_home'),
+            const Duration(seconds: 8));
+        if (result == null) {
+          throw const FormatException('Missing Home response');
+        }
         final List<dynamic> decoded = jsonDecode(result);
         final data = decoded
             .whereType<Map>()
@@ -616,7 +625,7 @@ class PythonService {
     final cleanId = videoId.trim();
     if (cleanId.isEmpty) return const Success([]);
 
-    final cacheKey = '${cleanId}_$limit';
+    final cacheKey = 'related_only_${cleanId}_$limit';
     if (!forceRefresh) {
       final cached = _relatedMemCache[cacheKey];
       if (cached != null && cached.isValid) {
@@ -629,10 +638,12 @@ class PythonService {
 
     final Future<Result<List<Map<String, String>>>> future = (() async {
       try {
-        final dynamic result = await _channel.invokeMethod('related_tracks', {
-          'videoId': cleanId,
-          'limit': limit,
-        }).timeout(const Duration(seconds: 10));
+        final dynamic result = await HomeRequests.submit(
+            () => _channel.invokeMethod('related_only', {
+                  'videoId': cleanId,
+                  'limit': limit,
+                }),
+            const Duration(seconds: 10));
         final data = _decodeSongList(result);
         if (data.isNotEmpty) {
           _putBounded(_relatedMemCache, cacheKey, data, _recCacheTtlMs);
@@ -674,10 +685,12 @@ class PythonService {
 
     final Future<Result<List<Map<String, String>>>> future = (() async {
       try {
-        final dynamic result = await _channel.invokeMethod('mood_mix', {
-          'mood': mood,
-          'limit': limit,
-        }).timeout(const Duration(seconds: 10));
+        final dynamic result = await HomeRequests.submit(
+            () => _channel.invokeMethod('mood_mix', {
+                  'mood': mood,
+                  'limit': limit,
+                }),
+            const Duration(seconds: 10));
         final data = _decodeSongList(result);
         if (data.isNotEmpty) {
           _putBounded(_moodMixMemCache, cacheKey, data, _recCacheTtlMs);

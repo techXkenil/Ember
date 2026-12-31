@@ -72,7 +72,7 @@ void main() {
     messenger.setMockMethodCallHandler(db, null);
   });
 
-  testWidgets('swipe between tabs and glass navbar tap switches screens smoothly',
+  testWidgets('swipe between tabs and navbar tap switches screens smoothly',
       (tester) async {
     final home = _StubHome();
     addTearDown(home.close);
@@ -103,13 +103,13 @@ void main() {
     expect(find.byType(LibraryScreen), findsOneWidget);
     expect(find.text('Your Library'), findsOneWidget);
 
-    // Tap About in glass bottom nav bar -> animates across to AboutScreen
+    // Tap About in bottom nav bar -> animates across to AboutScreen
     await tester.tap(find.byTooltip('About'));
     await tester.pumpAndSettle();
     expect(find.byType(AboutScreen), findsOneWidget);
     expect(find.text('Features'), findsOneWidget);
 
-    // Tap Home in glass bottom nav bar -> returns to HomeScreen
+    // Tap Home in bottom nav bar -> returns to HomeScreen
     await tester.tap(find.byTooltip('Home'));
     await tester.pumpAndSettle();
     expect(find.byType(HomeScreen), findsOneWidget);

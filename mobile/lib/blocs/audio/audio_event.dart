@@ -1,3 +1,4 @@
+import '../../services/recommendations/online_ranker.dart';
 import 'package:equatable/equatable.dart';
 
 abstract class AudioEvent extends Equatable {
@@ -12,16 +13,23 @@ class AudioPlayQueue extends AudioEvent {
   final int startIndex;
   final Duration? initialPosition;
   final bool isRecovery;
+  // Only the directly selected entry receives this token. Queue advances,
+  // repeats and shuffle must never inherit the original tap.
+  final Pick? pick;
+  final PlayEnd previousEnd;
 
   const AudioPlayQueue(
     this.tracks, {
     this.startIndex = 0,
     this.initialPosition,
     this.isRecovery = false,
+    this.pick,
+    this.previousEnd = PlayEnd.replacement,
   });
 
   @override
-  List<Object?> get props => [tracks, startIndex, initialPosition, isRecovery];
+  List<Object?> get props =>
+      [tracks, startIndex, initialPosition, isRecovery, pick, previousEnd];
 }
 
 class AudioPause extends AudioEvent {}

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'recommendations/online_ranker.dart';
 
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
@@ -6,6 +7,9 @@ import 'package:path/path.dart';
 class DatabaseService {
   static final DatabaseService instance = DatabaseService._init();
   static Future<Database>? _opening;
+  // All outstanding plays, writes and slate IDs live in this process.
+  int _epoch = 0;
+  int get epoch => _epoch;
 
   // The library and all recommendation shelves read the same snapshots.
   // Invalidate on writes, including writes made while a read is pending.
@@ -35,13 +39,14 @@ class DatabaseService {
 
     return await openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: _createDB,
       onUpgrade: (db, oldVersion, newVersion) async {
         // Safe migration: User playlists, favorites, history, and downloads are strictly preserved.
         if (oldVersion < 2) {
           await _createTelemetryTables(db);
         }
+        if (oldVersion < 3) await _addLearningSchema(db);
       },
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
@@ -96,6 +101,40 @@ class DatabaseService {
         timestamp INTEGER
       )
     ''');
+  }
+
+  // sqflite runs creation and upgrades in a transaction. All additions are
+  // nullable to keep v2 plays available without inventing training labels.
+  Future<void> _addLearningSchema(Database db) async {
+    const fields = {
+      'playId': 'TEXT',
+      'decisionId': 'TEXT',
+      'pickPosition': 'INTEGER',
+      'endReason': 'TEXT',
+      'endedAt': 'INTEGER',
+      'pickLabel': 'INTEGER',
+      'featureVersion': 'INTEGER',
+      'pickFeatures': 'TEXT',
+      'prediction': 'REAL',
+      'baseline': 'REAL',
+      'policy': 'TEXT',
+    };
+    final existing = (await db.rawQuery('PRAGMA table_info(play_events)'))
+        .map((row) => row['name'])
+        .toSet();
+    for (final entry in fields.entries) {
+      if (!existing.contains(entry.key)) {
+        await db.execute(
+            'ALTER TABLE play_events ADD COLUMN ${entry.key} ${entry.value}');
+      }
+    }
+    await db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS play_once ON play_events(playId)');
+    await db.execute('''CREATE TABLE IF NOT EXISTS pick_impressions (
+      decisionId TEXT NOT NULL, videoId TEXT NOT NULL, position INTEGER NOT NULL,
+      visibleAt INTEGER NOT NULL, PRIMARY KEY(decisionId,videoId))''');
+    await db.execute(
+        'CREATE INDEX IF NOT EXISTS impression_age ON pick_impressions(visibleAt)');
   }
 
   Future<void> _createDB(Database db, int version) async {
@@ -162,6 +201,7 @@ class DatabaseService {
     ''');
 
     await _createTelemetryTables(db);
+    await _addLearningSchema(db);
   }
 
   // --- Downloads ---
@@ -258,14 +298,26 @@ class DatabaseService {
   Future<List<Map<String, dynamic>>> _readAllDownloads() async {
     final db = await instance.database;
     final res = await db.query('downloads', orderBy: 'timestamp DESC');
-    return List.unmodifiable(res.map((e) {
-      return Map<String, dynamic>.unmodifiable({
-        'filePath': e['filePath'],
-        'trackData': Map<String, String>.unmodifiable(
-          jsonDecode(e['trackData'] as String),
-        ),
-      });
-    }));
+    final rows = <Map<String, dynamic>>[];
+    for (final entry in res) {
+      final raw = entry['trackData'];
+      if (raw is! String) continue;
+      try {
+        final track = jsonDecode(raw);
+        if (track is! Map ||
+            track['videoId'] is! String ||
+            track.values.any((value) => value is! String)) {
+          continue;
+        }
+        rows.add(Map<String, dynamic>.unmodifiable({
+          'filePath': entry['filePath'],
+          'trackData': Map<String, String>.unmodifiable(track),
+        }));
+      } on FormatException {
+        // Keep the remaining downloads accessible when one row is corrupt.
+      }
+    }
+    return List.unmodifiable(rows);
   }
 
   // --- Search History ---
@@ -377,30 +429,109 @@ class DatabaseService {
   static bool skippedEarly(int playedMs, int durationMs) =>
       playedMs < 20000 && (durationMs <= 0 || playedMs / durationMs < 0.25);
 
+  Future<void> recordImpression(Pick pick, int position) async {
+    if (!OnlineRanker.enabled || pick.epoch != epoch) return;
+    final db = await database;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await db.transaction((txn) async {
+      if (epoch != pick.epoch) return;
+      await txn.insert(
+          'pick_impressions',
+          {
+            'decisionId': pick.decision,
+            'videoId': pick.videoId,
+            'position': position,
+            'visibleAt': now,
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore);
+      await txn.delete('pick_impressions',
+          where: 'visibleAt < ? OR rowid IN '
+              '(SELECT rowid FROM pick_impressions ORDER BY visibleAt DESC LIMIT -1 OFFSET 3000)',
+          whereArgs: [now - Duration.millisecondsPerDay]);
+    });
+  }
+
+  Future<Map<String, int>> getImpressionCounts(int now) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+        'SELECT videoId, COUNT(*) AS n FROM pick_impressions '
+        'WHERE visibleAt >= ? GROUP BY videoId',
+        [now - Duration.millisecondsPerDay]);
+    return {for (final row in rows) row['videoId'] as String: row['n'] as int};
+  }
+
+  Future<void> expireLearningData(int now) async {
+    final db = await database;
+    await db.rawUpdate(
+        'UPDATE play_events SET pickFeatures=NULL, pickLabel=NULL, '
+        'prediction=NULL, baseline=NULL, decisionId=NULL, pickPosition=NULL, policy=NULL, featureVersion=NULL '
+        'WHERE featureVersion IS NOT NULL AND endedAt < ?',
+        [now - OnlineRanker.retentionMs]);
+    await db.delete('pick_impressions',
+        where: 'visibleAt < ?', whereArgs: [now - Duration.millisecondsPerDay]);
+  }
+
   Future<Map<String, dynamic>?> recordPlayEvent({
     required Map<String, String> track,
     required int playedMs,
     required int durationMs,
     String source = 'queue',
+    Listen? listen,
   }) async {
+    final revision = listen?.epoch ?? epoch;
+    if (revision != epoch) return null;
     final videoId = track['videoId'];
     if (videoId == null || videoId.isEmpty || playedMs < 1500) return null;
 
     final db = await instance.database;
     final now = DateTime.now();
     final nowMs = now.millisecondsSinceEpoch;
-    final startedAt = nowMs - playedMs;
+    final startedAt = listen?.startedAt ?? nowMs - playedMs;
+    final pick = OnlineRanker.enabled &&
+            listen?.pick?.videoId == videoId &&
+            listen?.pick?.epoch == revision
+        ? listen?.pick
+        : null;
+    final label = pick == null ? null : listen?.label(playedMs, durationMs);
     final ratio = durationMs > 0
         ? (playedMs / durationMs).clamp(0.0, 1.5)
         : (playedMs / 180000.0).clamp(0.0, 1.2);
-    final skippedEarly = DatabaseService.skippedEarly(playedMs, durationMs) ? 1 : 0;
+    final skippedEarly =
+        (listen == null || (listen.deliberate && durationMs > 0)) &&
+                DatabaseService.skippedEarly(playedMs, durationMs)
+            ? 1
+            : 0;
     final completed = (ratio >= 0.60 || playedMs >= 90000) ? 1 : 0;
     final artistNorm = normalizeArtistKey(track['artist']);
-    final bucket = currentTimeBucket(now);
+    final bucket =
+        currentTimeBucket(DateTime.fromMillisecondsSinceEpoch(startedAt));
 
     // Keep each event and its counters atomic, including rapid skips.
     final updated = await db.transaction((txn) async {
+      if (revision != epoch) return null;
+      if (listen != null &&
+          (await txn.query('play_events',
+                  columns: ['id'],
+                  where: 'playId = ?',
+                  whereArgs: [listen.playId],
+                  limit: 1))
+              .isNotEmpty) {
+        return null;
+      }
       await txn.insert('play_events', {
+        'playId': listen?.playId,
+        'endReason': listen?.end.name,
+        'endedAt': nowMs,
+        if (pick != null) ...{
+          'decisionId': pick.decision,
+          'pickPosition': listen?.position,
+          'baseline': pick.score,
+          'prediction': pick.prediction,
+          'featureVersion': OnlineRanker.version,
+          'pickFeatures': jsonEncode(pick.features),
+          'pickLabel': label,
+          'policy': OnlineRanker.trial ? 'trial' : 'rules',
+        },
         'videoId': videoId,
         'artistNormalized': artistNorm,
         'title': track['title'] ?? '',
@@ -455,6 +586,7 @@ class DatabaseService {
       await txn.insert('track_stats', row, conflictAlgorithm: ConflictAlgorithm.replace);
       return row;
     });
+    if (revision != epoch || updated == null) return null;
     _trackStatsCache?[videoId] = updated;
     return updated;
   }
@@ -579,14 +711,16 @@ class DatabaseService {
   }
 
   Future<void> clearAllPlaybackData() async {
+    _epoch++;
     final db = await instance.database;
     await db.transaction((txn) async {
       await txn.delete('play_history');
       await txn.delete('play_events');
       await txn.delete('track_stats');
+      await txn.delete('pick_impressions');
       await txn.delete(
         'cache',
-        where: 'key = ?',
+        where: "key = ? OR key LIKE 'local_mix_v2_%'",
         whereArgs: ['cache_built_home_v2'],
       );
     });
@@ -761,8 +895,9 @@ class DatabaseService {
   }
 
   // --- Cache (For Home Feed, etc) ---
-  Future<void> setCache(String key, String data) async {
+  Future<void> setCache(String key, String data, {int? expectedEpoch}) async {
     final db = await instance.database;
+    if (expectedEpoch != null && expectedEpoch != epoch) return;
     await db.insert(
         'cache',
         {

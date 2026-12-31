@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -68,7 +67,8 @@ void main() async {
         BlocProvider<ThemeCubit>(create: (_) => ThemeCubit()),
         BlocProvider<AudioBloc>(
           create: (_) => AudioBloc(
-            onTrackStarted: (track) => storageBloc.add(StorageAddPlayHistory(track)),
+            onTrackStarted: (track) =>
+                storageBloc.add(StorageAddPlayHistory(track)),
           ),
         ),
         BlocProvider<DownloadBloc>(create: (_) => DownloadBloc()),
@@ -121,7 +121,8 @@ class _MainLayoutState extends State<MainLayout> {
     const AboutScreen(),
   ];
 
-  static const _navItems = <({String label, IconData icon, IconData activeIcon})>[
+  static const _navItems =
+      <({String label, IconData icon, IconData activeIcon})>[
     (
       label: 'Home',
       icon: Icons.home_outlined,
@@ -342,7 +343,8 @@ class _MainLayoutState extends State<MainLayout> {
           await DatabaseService.instance.getCache('battery_opt_prompted');
       if (prompted == null) {
         await DatabaseService.instance.setCache('battery_opt_prompted', 'true');
-        final batteryStatus = await Permission.ignoreBatteryOptimizations.status;
+        final batteryStatus =
+            await Permission.ignoreBatteryOptimizations.status;
         if (!batteryStatus.isGranted) {
           await Permission.ignoreBatteryOptimizations.request();
         }
@@ -445,17 +447,25 @@ class _MainLayoutState extends State<MainLayout> {
                 );
               },
             ),
-            bottomNavigationBar: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const MiniPlayer(floating: true),
-                _GlassBottomNavBar(
-                  controller: _pageController,
-                  currentIndex: _currentIndex,
-                  items: _navItems,
-                  onTap: (index) => _selectTab(index, focusSearch: index == 1),
+            bottomNavigationBar: Material(
+              color: themeOption.surface,
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Divider(
+                        height: 1, thickness: 1, color: YTColors.divider),
+                    const MiniPlayer(),
+                    _BottomNavBar(
+                      currentIndex: _currentIndex,
+                      items: _navItems,
+                      onTap: (index) =>
+                          _selectTab(index, focusSearch: index == 1),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         );
@@ -484,208 +494,64 @@ class _KeepAliveTabState extends State<_KeepAliveTab>
   }
 }
 
-class _GlassBottomNavBar extends StatelessWidget {
-  const _GlassBottomNavBar({
-    required this.controller,
+class _BottomNavBar extends StatelessWidget {
+  const _BottomNavBar({
     required this.currentIndex,
     required this.items,
     required this.onTap,
   });
 
-  final PageController controller;
   final int currentIndex;
   final List<({String label, IconData icon, IconData activeIcon})> items;
   final ValueChanged<int> onTap;
 
   @override
   Widget build(BuildContext context) {
-    final bottomInset = MediaQuery.paddingOf(context).bottom;
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    const barRadius = 28.0;
-
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        16,
-        0,
-        16,
-        math.max(10.0, bottomInset + 6.0),
-      ),
-      child: RepaintBoundary(
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(barRadius),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.48),
-                blurRadius: 24,
-                offset: const Offset(0, 10),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(barRadius),
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 24.0, sigmaY: 24.0),
-              child: Container(
-                height: 66,
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(barRadius),
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.white.withValues(alpha: 0.13),
-                      YTColors.surface.withValues(alpha: 0.78),
+    return Row(
+      children: List.generate(items.length, (index) {
+        final item = items[index];
+        final selected = index == currentIndex;
+        final color = selected ? YTColors.primary : YTColors.secondary;
+        return Expanded(
+          child: Semantics(
+            selected: selected,
+            button: true,
+            child: Tooltip(
+              message: item.label,
+              excludeFromSemantics: true,
+              child: InkWell(
+                onTap: () => onTap(index),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(selected ? item.activeIcon : item.icon,
+                          size: 25, color: color),
+                      const SizedBox(height: 4),
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          item.label,
+                          maxLines: 1,
+                          style: TextStyle(
+                            color: color,
+                            height: 1.25,
+                            fontSize: 12,
+                            fontWeight:
+                                selected ? FontWeight.w700 : FontWeight.w500,
+                          ),
+                        ),
+                      ),
                     ],
                   ),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.16),
-                    width: 1.0,
-                  ),
-                ),
-                child: AnimatedBuilder(
-                  animation: controller,
-                  builder: (context, _) {
-                    final page = (controller.hasClients &&
-                            controller.position.hasContentDimensions)
-                        ? (controller.page ?? currentIndex.toDouble())
-                            .clamp(0.0, (items.length - 1).toDouble())
-                        : currentIndex.toDouble();
-
-                    return LayoutBuilder(
-                      builder: (context, constraints) {
-                        final tabWidth = constraints.maxWidth / items.length;
-                        final indicatorLeft = page * tabWidth;
-
-                        return Stack(
-                          children: [
-                            // Smooth sliding glass pill synced to swipe & tap transitions
-                            Positioned(
-                              left: indicatorLeft,
-                              top: 0,
-                              bottom: 0,
-                              width: tabWidth,
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(22),
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topLeft,
-                                    end: Alignment.bottomRight,
-                                    colors: [
-                                      YTColors.primary.withValues(alpha: 0.24),
-                                      YTColors.accent.withValues(alpha: 0.10),
-                                    ],
-                                  ),
-                                  border: Border.all(
-                                    color:
-                                        YTColors.primary.withValues(alpha: 0.36),
-                                    width: 1.0,
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: YTColors.primary
-                                          .withValues(alpha: 0.16),
-                                      blurRadius: 12,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-
-                            Row(
-                              children: List.generate(items.length, (i) {
-                                final item = items[i];
-                                final proximity =
-                                    (1.0 - (page - i).abs()).clamp(0.0, 1.0);
-                                final isSelected = currentIndex == i;
-                                final color = Color.lerp(
-                                  Colors.white60,
-                                  YTColors.primary,
-                                  proximity,
-                                )!;
-                                final iconScale = reduceMotion
-                                    ? 1.0
-                                    : (1.0 + 0.12 * proximity);
-                                final lift = reduceMotion ? 0.0 : -1.5 * proximity;
-
-                                return Expanded(
-                                  child: Semantics(
-                                    button: true,
-                                    selected: isSelected,
-                                    label: item.label,
-                                    child: Tooltip(
-                                      message: item.label,
-                                      child: Material(
-                                        color: Colors.transparent,
-                                        child: InkWell(
-                                          borderRadius:
-                                              BorderRadius.circular(22),
-                                          splashColor: YTColors.primary
-                                              .withValues(alpha: 0.14),
-                                          highlightColor: Colors.white
-                                              .withValues(alpha: 0.06),
-                                          onTap: () => onTap(i),
-                                          child: Container(
-                                            constraints: const BoxConstraints(
-                                              minHeight: 48,
-                                            ),
-                                            alignment: Alignment.center,
-                                            child: Transform.translate(
-                                              offset: Offset(0, lift),
-                                              child: Column(
-                                                mainAxisSize: MainAxisSize.min,
-                                                mainAxisAlignment:
-                                                    MainAxisAlignment.center,
-                                                children: [
-                                                  Transform.scale(
-                                                    scale: iconScale,
-                                                    child: Icon(
-                                                      proximity >= 0.5
-                                                          ? item.activeIcon
-                                                          : item.icon,
-                                                      size: 22,
-                                                      color: color,
-                                                    ),
-                                                  ),
-                                                  const SizedBox(height: 2),
-                                                  Text(
-                                                    item.label,
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: TextStyle(
-                                                      color: color,
-                                                      fontSize: 11,
-                                                      fontWeight:
-                                                          proximity >= 0.5
-                                                              ? FontWeight.w700
-                                                              : FontWeight.w500,
-                                                      letterSpacing: 0.1,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              }),
-                            ),
-                          ],
-                        );
-                      },
-                    );
-                  },
                 ),
               ),
             ),
           ),
-        ),
-      ),
+        );
+      }),
     );
   }
 }
