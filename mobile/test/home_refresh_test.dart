@@ -44,7 +44,8 @@ class _Home extends Fake implements HomeBloc {
 }
 
 void main() {
-  testWidgets('Home shows only the toolbar spinner and keeps the list mounted',
+  testWidgets(
+      'Home shows one indicator below the toolbar and keeps the list mounted',
       (tester) async {
     final home = _Home();
     addTearDown(home.changes.close);
@@ -58,23 +59,39 @@ void main() {
 
     final chip = find.text('Energize');
     final before = tester.element(chip);
-    await tester.drag(find.byType(RefreshIndicator), const Offset(0, 320));
+    final indicator = find.byType(RefreshProgressIndicator);
+    expect(indicator, findsNothing);
+    final pull = await tester
+        .startGesture(tester.getCenter(find.byType(RefreshIndicator)));
+    await pull.moveBy(const Offset(0, 40));
+    await pull.moveBy(const Offset(0, 110));
+    await tester.pump();
+    expect(indicator, findsOneWidget);
+    expect(home.requests, isEmpty);
+    await pull.moveBy(const Offset(0, 180));
+    await pull.up();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pump();
     expect(home.requests.single.forceRefresh, isTrue);
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
-    expect(find.byType(RefreshProgressIndicator), findsNothing);
+    expect(indicator, findsOneWidget);
+    expect(tester.getTopLeft(indicator).dy,
+        greaterThan(tester.getBottomLeft(find.byTooltip('Refresh')).dy));
+    expect(find.byIcon(Icons.refresh_rounded), findsOneWidget);
+    await tester.tap(find.byTooltip('Refresh'));
+    await tester.pump();
+    expect(home.requests, hasLength(1));
     expect(find.byType(LinearProgressIndicator), findsNothing);
     expect(tester.element(chip), same(before));
     home.finish();
     await tester.pumpAndSettle();
-    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(indicator, findsNothing);
 
     await tester.tap(find.byTooltip('Refresh'));
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
     expect(home.requests, hasLength(2));
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(indicator, findsOneWidget);
     expect(tester.element(chip), same(before));
     home.finish();
     await tester.pumpAndSettle();

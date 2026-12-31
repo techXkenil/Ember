@@ -11,6 +11,19 @@ Map<String, String> song(String id, [String? title, String? artist]) => {
 
 void main() {
   test(
+      'Quick picks rotates its second seed while keeping the recent anchor and exclusions',
+      () {
+    const seeds = ['recent', 'replay', 'like', 'morning'];
+    for (var i = 0; i < 4; i++) {
+      final ordered = RecommenderService.rotateHomeSeeds(seeds, i);
+      expect(ordered.take(2), ['recent', seeds[1 + i % 3]]);
+      expect(ordered, unorderedEquals(seeds));
+    }
+    expect(RecommenderService.rotateHomeSeeds(['one'], 1), ['one']);
+    expect(RecommenderService.rotateHomeSeeds([], 1), isEmpty);
+  });
+
+  test(
       'replays win across uploads and the next eligible quick pick fills the gap',
       () {
     final feed = HomeFeed();

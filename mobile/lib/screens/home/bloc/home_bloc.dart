@@ -12,6 +12,8 @@ import 'package:ember_flutter/utils/result.dart';
 import 'package:ember_flutter/screens/home/bloc/home_event.dart';
 import 'package:ember_flutter/screens/home/bloc/home_state.dart';
 import '../home_feed.dart';
+import '../../../services/recommendations/online_ranker.dart';
+import '../../../services/recommendations/retrieval.dart';
 
 class _FeedbackChanged extends HomeEvent {}
 
@@ -32,6 +34,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
   List<Map<String, dynamic>>? _cachedRemoteSections;
   bool _isColdStart = false;
   int _requestGeneration = 0;
+  int _epoch = DatabaseService.instance.epoch;
   int _lastTasteVersion = -1;
   bool _isSoftRefreshing = false;
   ({String? mood, bool forced, int taste, Future<void> done})? _activeLoad;
@@ -115,19 +118,21 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
 
     _isSoftRefreshing = true;
     final gen = _requestGeneration;
+    final taste = recommender.tasteVersion;
     try {
       final baseRemote = _cachedRemoteSections ??
           (await PythonService.getHome()).data ??
           const <Map<String, dynamic>>[];
       if (gen != _requestGeneration) return;
       if (baseRemote.isNotEmpty) _cachedRemoteSections = baseRemote;
-      final built = await _buildPersonalizedHomeSections(
-        remoteSections: baseRemote,
-        gen: gen,
-      );
+      final built =
+          await HomeRequests.scope(() => _buildPersonalizedHomeSections(
+                remoteSections: baseRemote,
+                gen: gen,
+              ));
       if (gen != _requestGeneration || built == null || built.isEmpty) return;
       _cachedBaseSections = built;
-      _lastTasteVersion = recommender.tasteVersion;
+      _lastTasteVersion = taste;
       _saveBuiltHomeCache(built);
       emit(HomeLoaded(built, activeMood: null, isColdStart: _isColdStart));
     } catch (_) {
@@ -138,6 +143,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
   }
 
   void _saveBuiltHomeCache(List<Map<String, dynamic>> sections) {
+    if (_epoch != DatabaseService.instance.epoch) return;
     unawaited(
       DatabaseService.instance
           .setCache(
@@ -147,6 +153,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
               'isColdStart': _isColdStart,
               'sections': sections,
             }),
+            expectedEpoch: _epoch,
           )
           .catchError((Object e) => debugPrint('Home cache write failed: $e')),
     );
@@ -173,6 +180,12 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e)));
       if (sections.isEmpty) return null;
+      for (final section in sections) {
+        final rawPicks = section['picks'];
+        if (rawPicks is Map) {
+          section['picks'] = RecommenderService.instance.restorePicks(rawPicks);
+        }
+      }
       return (
         sections: sections,
         isColdStart: decoded['isColdStart'] == true,
@@ -193,13 +206,25 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       // A pull and a toolbar tap can arrive before either paints a busy state.
       // Share the work but finish every caller's refresh gesture.
       if (active != null &&
+          _epoch == DatabaseService.instance.epoch &&
           active.mood == event.mood &&
           active.taste == taste &&
           (active.forced || !event.forceRefresh)) {
         await active.done;
         return;
       }
-      final done = _loadFeed(event, emit);
+      final foreground = Completer<void>();
+      final done = foreground.future;
+      final load =
+          HomeRequests.scope(() => _loadFeed(event, emit, foreground, taste));
+      // The BLoC handler stays alive for late shelves, independently of the
+      // caller's pull gesture. Duplicate callers await this same signal.
+      final caller = event.completer;
+      if (caller != null) {
+        unawaited(done.then((_) {
+          if (!caller.isCompleted) caller.complete();
+        }));
+      }
       _activeLoad = (
         mood: event.mood,
         forced: event.forceRefresh,
@@ -207,8 +232,9 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
         done: done
       );
       try {
-        await done;
+        await load;
       } finally {
+        if (!foreground.isCompleted) foreground.complete();
         if (identical(_activeLoad?.done, done)) _activeLoad = null;
       }
     } finally {
@@ -228,8 +254,17 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
   Future<void> _loadFeed(
     HomeLoadRequested event,
     Emitter<HomeState> emit,
+    Completer<void> foreground,
+    int taste,
   ) async {
     final gen = ++_requestGeneration;
+    if (_epoch != DatabaseService.instance.epoch) {
+      _epoch = DatabaseService.instance.epoch;
+      _cachedBaseSections = null;
+      _cachedRemoteSections = null;
+      _lastTasteVersion = -1;
+      emit(HomeLoading());
+    }
     final previousState = state;
     final previousLoaded = previousState is HomeLoaded ? previousState : null;
 
@@ -285,6 +320,24 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       );
     }
 
+    Timer? timeout;
+    void settle() {
+      timeout?.cancel();
+      if (!foreground.isCompleted) foreground.complete();
+      if (identical(_activeLoad?.done, foreground.future)) _activeLoad = null;
+    }
+
+    if (isPullToRefreshOnSameTab && event.mood == null) {
+      timeout = Timer(const Duration(milliseconds: 2500), () {
+        if (!emit.isDone && gen == _requestGeneration && state is HomeLoaded) {
+          final visible = state as HomeLoaded;
+          emit(HomeLoaded(visible.sections,
+              isColdStart: visible.isColdStart,
+              refreshError: 'Still updating. Showing saved picks for now.'));
+        }
+        settle();
+      });
+    }
     try {
       final recommender = RecommenderService.instance;
       if (event.mood != null) {
@@ -390,18 +443,27 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
             favorites.isEmpty &&
             recommender.getTopArtistNames(limit: 1).isEmpty;
 
-        // Paint available shelves while the remaining network work completes.
-        // Do not replace an existing feed with a partial refresh.
         final allowPreview = state is! HomeLoaded;
-        void preview(List<Map<String, dynamic>> shelves) {
-          if (!allowPreview ||
-              shelves.isEmpty ||
-              gen != _requestGeneration ||
-              emit.isDone) {
+        void preview(List<HomeSection> shelves) {
+          if (shelves.isEmpty || gen != _requestGeneration || emit.isDone) {
             return;
           }
-          emit(HomeLoaded(shelves,
-              isColdStart: _isColdStart, isRefreshing: true));
+          if (allowPreview) {
+            emit(HomeLoaded(shelves,
+                isColdStart: _isColdStart, isRefreshing: true));
+          } else if (isPullToRefreshOnSameTab &&
+              shelves.last['layout'] == 'quick_picks' &&
+              (shelves.last['tracks'] as List).length >= 4) {
+            final merged = HomeFeed.clean([
+              ...shelves,
+              ...previousLoaded.sections.where((s) =>
+                  s['layout'] != 'quick_picks' &&
+                  s['layout'] != 'listen_again'),
+            ]);
+            _cachedBaseSections = merged;
+            emit(HomeLoaded(merged, isColdStart: _isColdStart));
+            settle();
+          }
         }
 
         _FinishArtistShelf? pendingArtists;
@@ -458,7 +520,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
               }
             } else {
               _cachedBaseSections = sections;
-              _lastTasteVersion = recommender.tasteVersion;
+              _lastTasteVersion = taste;
               _saveBuiltHomeCache(sections);
               emit(
                 HomeLoaded(
@@ -471,9 +533,17 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
             }
           case Failure():
             if (isPullToRefreshOnSameTab) {
+              final retained = HomeFeed.clean([
+                ...?personalBase,
+                ...previousLoaded.sections.where((s) =>
+                    !(personalBase ?? const <HomeSection>[]).any((p) =>
+                        p['title'] == s['title'] &&
+                        p['layout'] == s['layout'])),
+              ]);
+              _cachedBaseSections = retained;
               emit(
                 HomeLoaded(
-                  HomeFeed.clean(previousLoaded.sections),
+                  retained,
                   activeMood: null,
                   isColdStart: _isColdStart,
                   refreshError: result.message,
@@ -482,7 +552,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
             } else if (personalBase != null && personalBase.isNotEmpty) {
               final eligible = HomeFeed.clean(personalBase);
               _cachedBaseSections = eligible;
-              _lastTasteVersion = recommender.tasteVersion;
+              _lastTasteVersion = taste;
               emit(
                 HomeLoaded(
                   eligible,
@@ -505,7 +575,9 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       if (isPullToRefreshOnSameTab) {
         emit(
           HomeLoaded(
-            HomeFeed.clean(previousLoaded.sections),
+            HomeFeed.clean(state is HomeLoaded
+                ? (state as HomeLoaded).sections
+                : previousLoaded.sections),
             activeMood: previousLoaded.activeMood,
             isColdStart: previousLoaded.isColdStart,
             refreshError: 'Refresh failed. Check your connection.',
@@ -519,6 +591,8 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       if (state case HomeLoaded visible when visible.isRefreshing) {
         emit(HomeLoaded(visible.sections, isColdStart: visible.isColdStart));
       }
+    } finally {
+      timeout?.cancel();
     }
   }
 
@@ -610,6 +684,8 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
   }) async {
     final recommender = RecommenderService.instance;
     final db = DatabaseService.instance;
+    await recommender.initializeAffinities();
+    if (gen != _requestGeneration) return null;
     final localMeta = await Future.wait<dynamic>([
       db.getPlayHistory(),
       if (preselectedSeeds == null)
@@ -624,35 +700,10 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
         .where((t) => t['videoId'] == seedIds.first)
         .firstOrNull?['artist'];
 
-    final listenFuture = recommender
+    final listenAgain = await recommender
         .getListenAgainTracks(limit: 16)
         .catchError((_) => <Map<String, String>>[]);
-    final recsFuture = recommender
-        .getRecommendations(
-          seedIds,
-          currentArtist: latestArtist,
-          previousPicks: previousPicks,
-          limit: 28,
-          forHome: true,
-        )
-        .catchError((_) => <Map<String, String>>[]);
-    final mixesFuture = recommender
-        .getDailyMixShelves(maxMixes: 3, rotate: rotate)
-        .catchError((_) => <Map<String, dynamic>>[]);
-    final inspiredFuture = recommender
-        .getInspiredByShelf(limit: 16, rotate: rotate)
-        .catchError((_) => null);
-    final forgottenFuture = recommender
-        .getForgottenFavoritesTracks(limit: 12)
-        .catchError((_) => <Map<String, String>>[]);
-    final artistsFuture = recommender.getTopArtistNames(limit: 4).length >= 4
-        ? _fetchTopArtists(recommender, db, const [])
-        : recsFuture
-            .then((tracks) => _fetchTopArtists(recommender, db, tracks));
-
-    final listenAgain = await listenFuture;
     if (gen != _requestGeneration) return null;
-
     final feed = HomeFeed();
     feed.add({
       'title': 'Listen again',
@@ -661,16 +712,58 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
     });
     if (feed.sections.isNotEmpty) onPreview?.call([...feed.sections]);
 
-    final recs = await recsFuture;
+    final picks = <String, Pick>{};
+    final recs = await recommender.getRecommendations(
+      seedIds,
+      currentArtist: latestArtist,
+      previousPicks: previousPicks,
+      limit: 28,
+      forHome: true,
+      picks: picks,
+      current: () => gen == _requestGeneration && !isClosed,
+      excludeIds: {
+        for (final t in listenAgain)
+          if (t['videoId'] != null) t['videoId']!
+      },
+      reservedKeys: {
+        for (final t in listenAgain)
+          RecommenderService.normalizeTrackKey(t['title'], t['artist'])
+      },
+    ).catchError((_) => <Map<String, String>>[]);
     if (gen != _requestGeneration) return null;
     feed.add({
       'title': 'Quick picks',
       'layout': 'quick_picks',
       'tracks': recs,
+      if (picks.isNotEmpty)
+        'picks': {
+          for (final t in recs.take(16))
+            if (picks.containsKey(t['videoId']))
+              t['videoId']!: picks[t['videoId']]!
+        },
     }, limit: 16);
     if (feed.sections.lastOrNull?['layout'] == 'quick_picks') {
       onPreview?.call([...feed.sections]);
     }
+
+    // These requests share the foreground caches and cannot occupy the last
+    // Home slot while a new pull is trying to start.
+    final mixesFuture = HomeRequests.scope(
+            () => recommender.getDailyMixShelves(maxMixes: 3, rotate: rotate),
+            background: true)
+        .catchError((_) => <Map<String, dynamic>>[]);
+    final inspiredFuture = HomeRequests.scope(
+            () => recommender.getInspiredByShelf(limit: 16, rotate: rotate),
+            background: true)
+        .catchError((_) => null);
+    final forgottenFuture = recommender
+        .getForgottenFavoritesTracks(limit: 12)
+        .catchError((_) => <Map<String, String>>[]);
+    List<Map<String, dynamic>>? readyArtists;
+    final artistsFuture = HomeRequests.scope(
+            () => _fetchTopArtists(recommender, db, recs),
+            background: true)
+        .then((artists) => readyArtists = artists);
 
     final mixes = await mixesFuture;
     final inspired = await inspiredFuture;
@@ -683,16 +776,15 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       'tracks': const <Map<String, String>>[],
     });
 
-    // Artist pages can finish after a playable feed has been delivered.
-    final artists = deferArtists == null || feed.sections.isEmpty
-        ? await artistsFuture
-        : await artistsFuture.timeout(const Duration(milliseconds: 350),
-            onTimeout: () {
-            deferArtists(artistsFuture, feed.sections.length);
-            return const <Map<String, dynamic>>[];
-          });
-    if (gen != _requestGeneration) return null;
-    feed.add(_artistShelf(artists));
+    if (deferArtists != null &&
+        feed.sections.isNotEmpty &&
+        readyArtists == null) {
+      deferArtists(artistsFuture, feed.sections.length);
+    } else {
+      final artists = readyArtists ?? await artistsFuture;
+      if (gen != _requestGeneration) return null;
+      feed.add(_artistShelf(artists));
+    }
     if (inspired != null) {
       feed.add({...inspired, 'layout': 'carousel'}, minimum: 4, limit: 12);
     }

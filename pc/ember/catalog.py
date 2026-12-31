@@ -226,7 +226,9 @@ class CatalogSource:
         log.debug("radio for %s -> %d track(s)", seed_id, len(related))
         return related
 
-    def song_related(self, seed_id: str, limit: int = 24) -> List[Song]:
+    def song_related(
+        self, seed_id: str, limit: int = 24, *, allow_radio_fill: bool = True
+    ) -> List[Song]:
         """Fetch deeper 'You might also like' tracks via YTMusic get_song_related."""
         seed_id = (seed_id or "").strip()
         if not seed_id:
@@ -240,7 +242,8 @@ class CatalogSource:
             )
             related_id = watch.get("related")
             if not related_id:
-                return self.similar(seed_id, limit=limit)
+                # Android already schedules radio separately for this seed.
+                return self.similar(seed_id, limit=limit) if allow_radio_fill else []
             shelves = _with_retry(
                 lambda: self.api.get_song_related(related_id),
                 max_attempts=2,
@@ -248,6 +251,8 @@ class CatalogSource:
                 operation_name=f"song_related({related_id})",
             )
         except Exception as exc:
+            if not allow_radio_fill:
+                raise  # The bridge distinguishes a failed request from a missing tab.
             log.warning("song_related failed for %s: %s", seed_id, exc)
             return []
 
@@ -280,7 +285,7 @@ class CatalogSource:
                         break
             idx += 1
 
-        if len(songs) < limit // 2:
+        if allow_radio_fill and len(songs) < limit // 2:
             for extra in self.similar(seed_id, limit=limit):
                 if extra.video_id and extra.video_id not in seen:
                     seen.add(extra.video_id)

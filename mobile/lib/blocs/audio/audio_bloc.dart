@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import '../../services/recommendations/online_ranker.dart';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -45,10 +46,16 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   // Play-session telemetry & live queue steering
   Map<String, String>? _sessionTrack;
   Map<String, String>? _lastEnjoyedTrack;
-  int _sessionAccumulatedMs = 0;
+  int _lastEnjoyedEpoch = -1;
+  final _audible = Stopwatch();
+  Pick? _selection;
+  int? _pickPosition;
+  int _sessionEpoch = 0;
+  int _firstReadyAt = 0;
+  String _playId = '';
+  bool _unreliable = false;
   int _sessionDurationMs = 0;
   bool _reportedStart = false;
-  DateTime? _sessionPlayStartedAt;
   String _sessionSource = 'queue';
 
   // Storage of stream subs
@@ -369,6 +376,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
   Future<void> _recoverCurrentTrack({bool forceRefresh = true}) async {
     if (isClosed || _isRecoveringError || state.queue.isEmpty) return;
+    _unreliable = true;
     _isRecoveringError = true;
     final gen = _queueGeneration;
     try {
@@ -401,9 +409,16 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         }
       }
 
-      if (currQueueIndex + 1 < state.queue.length && !isClosed && gen == _queueGeneration && _shouldBePlaying && _currentQueueIndex() == currQueueIndex) {
-        add(AudioPlayQueue(state.queue, startIndex: currQueueIndex + 1));
-      } else if (!isClosed && gen == _queueGeneration && _currentQueueIndex() == currQueueIndex) {
+      if (currQueueIndex + 1 < state.queue.length &&
+          !isClosed &&
+          gen == _queueGeneration &&
+          _shouldBePlaying &&
+          _currentQueueIndex() == currQueueIndex) {
+        add(AudioPlayQueue(state.queue,
+            startIndex: currQueueIndex + 1, previousEnd: PlayEnd.failed));
+      } else if (!isClosed &&
+          gen == _queueGeneration &&
+          _currentQueueIndex() == currQueueIndex) {
         _shouldBePlaying = false;
         _syncWakeLock();
         await player.stop();
@@ -433,52 +448,82 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     }
   }
 
-  void _beginSessionTelemetry(Map<String, String> track, {String source = 'queue'}) {
-    if (_sessionTrack?['videoId'] == track['videoId']) return;
-    _flushSessionTelemetry();
+  void _beginSessionTelemetry(Map<String, String> track,
+      {String source = 'queue',
+      Pick? pick,
+      int? position,
+      PlayEnd previousEnd = PlayEnd.advance}) {
+    if (_sessionTrack?['videoId'] == track['videoId']) {
+      _syncSessionClock();
+      return;
+    }
+    _flushSessionTelemetry(previousEnd);
     _sessionTrack = track;
+    _sessionEpoch = DatabaseService.instance.epoch;
+    _playId = OnlineRanker.id();
+    _unreliable = false;
     _reportedStart = false;
     _sessionDurationMs = player.duration?.inMilliseconds ?? 0;
-    _sessionSource = source;
+    _selection =
+        pick?.videoId == track['videoId'] && pick?.epoch == _sessionEpoch
+            ? pick
+            : null;
+    _pickPosition = _selection == null ? null : position;
+    _sessionSource = _selection == null ? source : 'quick_picks';
     _syncSessionClock();
   }
 
-  // Count audible time only. just_audio can report playing during buffering.
+  // A monotonic clock ignores seeks, wall clock adjustments and buffering.
   void _syncSessionClock() {
     final track = _sessionTrack;
     if (track == null) return;
     if (_sourceReady && player.playing && player.processingState == ProcessingState.ready) {
-      _sessionPlayStartedAt ??= DateTime.now();
+      _audible.start();
       _sessionDurationMs = player.duration?.inMilliseconds ?? _sessionDurationMs;
       if (!_reportedStart) {
+        _firstReadyAt = DateTime.now().millisecondsSinceEpoch;
         _reportedStart = true;
         onTrackStarted?.call(track);
       }
-    } else if (_sessionPlayStartedAt != null) {
-      _sessionAccumulatedMs += DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds;
-      _sessionPlayStartedAt = null;
+    } else {
+      _audible.stop();
     }
   }
 
-  void _flushSessionTelemetry() {
+  void _flushSessionTelemetry([PlayEnd reason = PlayEnd.interrupted]) {
     final track = _sessionTrack;
     if (track == null) return;
-    final playedMs = _sessionAccumulatedMs + (_sessionPlayStartedAt == null
-        ? 0 : DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds);
+    _audible.stop();
+    final playedMs = _audible.elapsedMilliseconds;
+    _audible.reset();
     _sessionTrack = null;
-    _sessionPlayStartedAt = null;
-    _sessionAccumulatedMs = 0;
-    if (playedMs < 1500) return;
-
-    // Keep explicit queue items intact. Use the last enjoyed track as a
-    // secondary seed when the next radio extension is needed.
-    if (playedMs >= 20000) _lastEnjoyedTrack = track;
-    unawaited(RecommenderService.instance.recordPlaybackTelemetry(
+    final listen = Listen(
+        playId: _playId,
+        epoch: _sessionEpoch,
+        startedAt: _firstReadyAt,
+        pick: _selection,
+        position: _pickPosition,
+        end: reason,
+        unreliable: _unreliable);
+    _selection = null;
+    if (!_reportedStart ||
+        playedMs < 1500 ||
+        _sessionEpoch != DatabaseService.instance.epoch) {
+      return;
+    }
+    if (playedMs >= 20000 && !listen.interrupted) {
+      _lastEnjoyedTrack = track;
+      _lastEnjoyedEpoch = _sessionEpoch;
+    }
+    unawaited(RecommenderService.instance
+        .recordPlaybackTelemetry(
       track: track,
       playedMs: playedMs,
       durationMs: _sessionDurationMs,
       source: _sessionSource,
-    ).catchError((Object e) {
+      listen: listen,
+    )
+        .catchError((Object e) {
       debugPrint('Could not save play event: $e');
       return false;
     }));
@@ -581,7 +626,9 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     _lastPositionProgressAt = DateTime.now();
     if (!event.isRecovery) {
       _trackRetryCounts.clear();
-      _flushSessionTelemetry();
+      _flushSessionTelemetry(_sessionTrack?['videoId'] == videoId
+          ? PlayEnd.interrupted
+          : event.previousEnd);
     } else {
       _syncSessionClock();
     }
@@ -626,7 +673,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       _sourceReady = true;
       emit(state.copyWith(isFetchingStream: false));
       _lastPositionProgressAt = DateTime.now();
-      _beginSessionTelemetry(track);
+      _beginSessionTelemetry(track, pick: event.pick, position: offset);
       if (_shouldBePlaying && !player.playing) unawaited(player.play());
       _syncWakeLock();
       unawaited(_preloadNext(offset + 1));
@@ -654,7 +701,8 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       }
     }
     if (offset + 1 < state.queue.length && _shouldBePlaying) {
-      add(AudioPlayQueue(state.queue, startIndex: offset + 1));
+      add(AudioPlayQueue(state.queue,
+          startIndex: offset + 1, previousEnd: PlayEnd.failed));
     } else {
       _shouldBePlaying = false;
       emit(state.copyWith(isFetchingStream: false));
@@ -676,7 +724,10 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         if (track['videoId'] == state.currentTrack?['videoId']) return;
         _lastPositionProgressAt = DateTime.now();
         _lastRecordedPosition = Duration.zero;
-        _beginSessionTelemetry(track, source: 'autoplay');
+        _beginSessionTelemetry(track,
+            source: queueIndex < _requestedQueueLength
+                ? 'queue_advance'
+                : 'autoplay');
 
         emit(
           state
@@ -708,6 +759,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     List<Map<String, String>> activeQueue,
     Emitter<AudioState> emit, {
     required int gen,
+    PlayEnd reason = PlayEnd.interrupted,
   }) async {
     if (targetIndex < 0 || targetIndex >= activeQueue.length) return;
     if (_canSeekNativeIndex(targetIndex)) {
@@ -716,7 +768,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       _trackRetryCounts.clear();
       _lastPositionProgressAt = DateTime.now();
       _lastRecordedPosition = Duration.zero;
-      _beginSessionTelemetry(track);
+      _beginSessionTelemetry(track, previousEnd: reason);
       emit(
         state
             .copyWithNullified(dominantColor: true)
@@ -746,7 +798,8 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       }
     }
     if (!isClosed && gen == _queueGeneration && _shouldBePlaying) {
-      add(AudioPlayQueue(activeQueue, startIndex: targetIndex));
+      add(AudioPlayQueue(activeQueue,
+          startIndex: targetIndex, previousEnd: reason));
     }
   }
 
@@ -783,7 +836,8 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         !isClosed &&
         gen == _queueGeneration &&
         _shouldBePlaying) {
-      await _switchToQueueIndex(nextQueueIndex, activeQueue, emit, gen: gen);
+      await _switchToQueueIndex(nextQueueIndex, activeQueue, emit,
+          gen: gen, reason: PlayEnd.next);
     } else if (_radioLoadingIndicator) {
       _radioLoadingIndicator = false;
       emit(state.copyWith(isFetchingStream: false));
@@ -838,6 +892,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       state.queue,
       emit,
       gen: _queueGeneration,
+      reason: PlayEnd.replacement,
     );
   }
 
@@ -954,6 +1009,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   Future<void> _handlePlaybackCompleted() async {
     if (isClosed || _isHandlingCompletion || !_sourceReady || !_shouldBePlaying) return;
     _isHandlingCompletion = true;
+    _flushSessionTelemetry(PlayEnd.completed);
     final gen = _queueGeneration;
     try {
       final currNative = player.currentIndex ?? 0;
@@ -1131,6 +1187,9 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     final seed = queue.last;
     final seedId = seed['videoId'] ?? '';
     if (seedId.isEmpty) return queue;
+    if (_lastEnjoyedEpoch != DatabaseService.instance.epoch) {
+      _lastEnjoyedTrack = null;
+    }
     final enjoyedId = _lastEnjoyedTrack?['videoId'] ?? '';
     final activeIds = queue.map((t) => t['videoId'] ?? '').toSet();
     final sameVibeAnchor = enjoyedId.isNotEmpty &&

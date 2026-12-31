@@ -9,6 +9,8 @@ import '../../theme.dart';
 import '../../widgets/discovery_ui.dart';
 import '../../widgets/shared_ui.dart';
 import 'home_feed.dart';
+import 'pick_exposure.dart';
+import '../../services/recommendations/online_ranker.dart';
 
 List<DiscoveryTrack> _tracks(Map section) =>
     (section['tracks'] as List? ?? const [])
@@ -31,6 +33,9 @@ class HomeShelf extends StatelessWidget {
     final items = _tracks(section);
     if (items.isEmpty && mixes.isEmpty) return const SizedBox.shrink();
     final queue = items.where(canPlay).toList();
+    final picks = section['picks'] is Map<String, Pick>
+        ? section['picks'] as Map<String, Pick>
+        : const <String, Pick>{};
     final isMood = layout == 'mood_hero';
     final mood =
         MusicMood.values.where((m) => m.label == section['mood']).firstOrNull;
@@ -38,7 +43,10 @@ class HomeShelf extends StatelessWidget {
     final subtitle = isMood ? section['subtitle']?.toString() ?? '' : '';
     void open(DiscoveryTrack t) {
       if (canPlay(t)) {
-        SharedUI.playFromList(context, queue, queue.indexOf(t));
+        final pick = picks[t['videoId']];
+        final index = queue.indexOf(t);
+        if (pick != null) PickExposure.record(pick, index);
+        SharedUI.playFromList(context, queue, index, pick: pick);
       } else if (const {'album', 'artist', 'playlist', 'podcast'}
           .contains(t['type'])) {
         SharedUI.handleItemTap(context, t, const [], 0);
@@ -47,7 +55,7 @@ class HomeShelf extends StatelessWidget {
 
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
-        padding: const EdgeInsets.fromLTRB(16, 22, 12, 10),
+        padding: const EdgeInsets.fromLTRB(16, 16, 12, 6),
         child: Row(children: [
           Expanded(
               child: Column(
@@ -59,7 +67,7 @@ class HomeShelf extends StatelessWidget {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                            fontSize: isMood ? 26 : 21,
+                            fontSize: isMood ? 26 : 22,
                             fontWeight: FontWeight.w800,
                             color: isMood ? accent : Colors.white,
                             letterSpacing: -.6,
@@ -84,15 +92,7 @@ class HomeShelf extends StatelessWidget {
                 height: isMood ? 42 : 34,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: isMood
-                      ? accent
-                      : Colors.white.withValues(alpha: .10),
-                  border: isMood
-                      ? null
-                      : Border.all(
-                          color: Colors.white.withValues(alpha: .14),
-                          width: 1,
-                        ),
+                  color: isMood ? accent : YTColors.surfaceLight,
                 ),
                 child: Icon(Icons.play_arrow_rounded,
                     color: isMood ? Colors.black : Colors.white, size: 22),
@@ -103,7 +103,8 @@ class HomeShelf extends StatelessWidget {
       if (mixes.isNotEmpty)
         _MixCarousel(mixes)
       else if (layout == 'listen_again' || layout == 'quick_picks' || isMood)
-        _TrackGrid(items, compact: layout == 'listen_again', open: open)
+        _TrackGrid(items,
+            picks: picks, compact: layout == 'listen_again', open: open)
       else
         _ArtworkCarousel(items, open: open),
     ]);
@@ -113,7 +114,20 @@ class HomeShelf extends StatelessWidget {
 typedef _Open = void Function(DiscoveryTrack track);
 
 class _TrackGrid extends StatelessWidget {
-  const _TrackGrid(this.items, {required this.compact, required this.open});
+  const _TrackGrid(this.items,
+      {required this.picks, required this.compact, required this.open});
+  final Map<String, Pick> picks;
+  Widget _row(DiscoveryTrack t) {
+    final child = DiscoveryRow(t, onTap: () => open(t));
+    final pick = picks[t['videoId']];
+    if (pick == null) return child;
+    return PickExposure(
+        key: ObjectKey(pick),
+        pick: pick,
+        index: items.indexOf(t),
+        child: child);
+  }
+
   final List<DiscoveryTrack> items;
   final bool compact;
   final _Open open;
@@ -152,7 +166,7 @@ class _TrackGrid extends StatelessWidget {
                         child: Center(
                           child: compact
                               ? _Replay(t, onTap: () => open(t))
-                              : DiscoveryRow(t, onTap: () => open(t)),
+                              : _row(t),
                         )),
                 ]),
               )),
@@ -237,15 +251,10 @@ class _Replay extends StatelessWidget {
           child: Ink(
             decoration: BoxDecoration(
               color: isCurrent
-                  ? YTColors.primary.withValues(alpha: .14)
-                  : Colors.white.withValues(alpha: .075),
+                  ? Color.alphaBlend(
+                      YTColors.primary.withValues(alpha: .15), YTColors.surface)
+                  : YTColors.surfaceLight,
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: isCurrent
-                    ? YTColors.primary.withValues(alpha: .5)
-                    : Colors.white.withValues(alpha: .07),
-                width: 1,
-              ),
             ),
             child: InkWell(
               borderRadius: BorderRadius.circular(12),
@@ -412,55 +421,57 @@ class _MixCarousel extends StatelessWidget {
                               borderRadius: BorderRadius.circular(16),
                               child: SizedBox.square(
                                   dimension: width,
-                                child: Stack(fit: StackFit.expand, children: [
-                                  Column(children: [
-                                    for (var row = 0; row < 2; row++)
-                                      Row(children: [
-                                        for (var col = 0; col < 2; col++)
-                                          DiscoveryCover(
-                                              tracks[(row * 2 + col) %
-                                                  tracks.length],
-                                              size: width / 2,
-                                              radius: 0,
-                                              showPlaying: false),
-                                      ]),
-                                  ]),
-                                  DecoratedBox(
-                                      decoration: BoxDecoration(
-                                          gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [
-                                      Colors.transparent,
-                                      accent.withValues(alpha: .12),
-                                      Colors.black87
-                                    ],
-                                    stops: const [0, .48, 1],
-                                  ))),
-                                  Positioned(
-                                      bottom: 12,
-                                      left: 12,
-                                      right: 12,
-                                      child: Row(children: [
-                                        Expanded(
-                                            child: Text(mix['title'] ?? 'Mix',
-                                                maxLines: 2,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 21,
-                                                    height: 1.1,
-                                                    fontWeight: FontWeight.w800,
-                                                    letterSpacing: -.6))),
-                                        CircleAvatar(
-                                            radius: 18,
-                                            backgroundColor: accent,
-                                            child: const Icon(
-                                                Icons.play_arrow_rounded,
-                                                color: Colors.black,
-                                                semanticLabel: 'Play mix')),
-                                      ])),
-                                ]))),
+                                  child: Stack(fit: StackFit.expand, children: [
+                                    Column(children: [
+                                      for (var row = 0; row < 2; row++)
+                                        Row(children: [
+                                          for (var col = 0; col < 2; col++)
+                                            DiscoveryCover(
+                                                tracks[(row * 2 + col) %
+                                                    tracks.length],
+                                                size: width / 2,
+                                                radius: 0,
+                                                showPlaying: false),
+                                        ]),
+                                    ]),
+                                    DecoratedBox(
+                                        decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        Colors.transparent,
+                                        accent.withValues(alpha: .12),
+                                        Colors.black87
+                                      ],
+                                      stops: const [0, .48, 1],
+                                    ))),
+                                    Positioned(
+                                        bottom: 12,
+                                        left: 12,
+                                        right: 12,
+                                        child: Row(children: [
+                                          Expanded(
+                                              child: Text(mix['title'] ?? 'Mix',
+                                                  maxLines: 2,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 21,
+                                                      height: 1.1,
+                                                      fontWeight:
+                                                          FontWeight.w800,
+                                                      letterSpacing: -.6))),
+                                          CircleAvatar(
+                                              radius: 18,
+                                              backgroundColor: accent,
+                                              child: const Icon(
+                                                  Icons.play_arrow_rounded,
+                                                  color: Colors.black,
+                                                  semanticLabel: 'Play mix')),
+                                        ])),
+                                  ]))),
                         ),
                         const SizedBox(height: 9),
                         Text(mix['subtitle'] ?? '',

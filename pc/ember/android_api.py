@@ -309,6 +309,16 @@ def related_tracks(video_id: str, limit: int = 24) -> List[Dict[str, str]]:
         return []
 
 
+def related_only_json(video_id: str, limit: int = 24) -> str:
+    """Independent related evidence. Never request a second radio playlist."""
+    if not video_id or not video_id.strip() or limit <= 0:
+        return "[]"
+    tracks = _get_catalog().song_related(
+        video_id.strip(), limit=int(limit), allow_radio_fill=False
+    )
+    return json.dumps([_song_to_dict(t) for t in tracks if t and t.video_id])
+
+
 def related_tracks_json(video_id: str, limit: int = 24) -> str:
     """Fast JSON-serialized related tracks for Kotlin/Dart bridge."""
     return json.dumps(related_tracks(video_id, limit=limit))

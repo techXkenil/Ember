@@ -32,7 +32,7 @@ class AiRecommendationService {
     Set<String> previousPicks = const {},
   }) async {
     final requestKey =
-        '${mood}_${forceRefresh}_${RecommenderService.instance.feedbackChanges.value}';
+        '${DatabaseService.instance.epoch}_${mood}_${forceRefresh}_${RecommenderService.instance.feedbackChanges.value}';
     if (_activeRequests.containsKey(requestKey)) {
       return _activeRequests[requestKey]!;
     }
@@ -74,6 +74,7 @@ class AiRecommendationService {
   }) async {
     try {
       final db = DatabaseService.instance;
+      final epoch=db.epoch;
       final recommender = RecommenderService.instance;
 
       // 1. Cache Layer (4h TTL, bypassed on forceRefresh)
@@ -150,6 +151,7 @@ class AiRecommendationService {
                   'discovery': responseObj.discoverySongs,
                   'reason': responseObj.reason,
                 }),
+                expectedEpoch: epoch,
               )
               .catchError(
                   (Object e) => debugPrint('Mood cache write failed: $e')),
